@@ -1,6 +1,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from tkinter import messagebox, ttk
 import tkinter as tk
@@ -31,7 +31,18 @@ TEXT = "#203B38"
 MUTED = "#71827D"
 
 FieldKind = Literal[
-    "text", "integer", "decimal", "date", "boolean", "choice", "role", "password"
+    "text",
+    "integer",
+    "decimal",
+    "date",
+    "boolean",
+    "choice",
+    "nonnegative_integer",
+    "role",
+    "client",
+    "service",
+    "tariff",
+    "password",
 ]
 CreateFunction = Callable[..., int]
 UpdateFunction = Callable[..., Row]
@@ -101,12 +112,22 @@ MODULES = {
         columns=(
             ColumnSpec("id_servicio", "ID", 70),
             ColumnSpec("nombre", "Servicio", 300),
+            ColumnSpec("descripcion", "Descripción", 360),
+            ColumnSpec("tarifa", "Tarifa", 250),
             ColumnSpec("capacidad_maxima", "Capacidad", 120),
+            ColumnSpec("cupos_disponibles", "Cupos disponibles", 150),
             ColumnSpec("activo", "Activo", 100),
         ),
         fields=(
             FieldSpec("nombre", "Nombre del servicio"),
+            FieldSpec("descripcion", "Descripción"),
+            FieldSpec("id_tarifa", "Tarifa", "tariff"),
             FieldSpec("capacidad_maxima", "Capacidad máxima", "integer"),
+            FieldSpec(
+                "cupos_disponibles",
+                "Cupos disponibles",
+                "nonnegative_integer",
+            ),
             FieldSpec("activo", "Activo", "boolean", default=True),
         ),
         list_rows=crud_servicios.listar_servicios,
@@ -121,10 +142,10 @@ MODULES = {
         columns=(
             ColumnSpec("id_reserva", "ID", 65),
             ColumnSpec("codigo_trazabilidad", "Código", 245),
-            ColumnSpec("id_cliente", "Cliente", 85),
-            ColumnSpec("id_servicio", "Servicio", 85),
-            ColumnSpec("id_tarifa", "Tarifa", 75),
-            ColumnSpec("id_empleado", "Empleado", 90),
+            ColumnSpec("cliente_nombre", "Cliente", 220),
+            ColumnSpec("servicio_nombre", "Servicio", 240),
+            ColumnSpec("tarifa_nombre", "Tarifa", 180),
+            ColumnSpec("empleado_nombre", "Empleado", 190),
             ColumnSpec("fecha_inicio", "Inicio", 110),
             ColumnSpec("fecha_fin", "Término", 110),
             ColumnSpec("cantidad_cupos", "Cupos", 75),
@@ -132,20 +153,25 @@ MODULES = {
             ColumnSpec("estado", "Estado", 125),
         ),
         fields=(
-            FieldSpec("id_cliente", "ID del cliente", "integer"),
-            FieldSpec("id_servicio", "ID del servicio", "integer"),
-            FieldSpec("id_tarifa", "ID de la tarifa", "integer"),
-            FieldSpec("fecha_inicio", "Fecha de inicio", "date"),
-            FieldSpec("fecha_fin", "Fecha de término", "date"),
+            FieldSpec("id_cliente", "Cliente (RUT)", "client"),
+            FieldSpec("id_servicio", "Servicio", "service"),
+            FieldSpec("id_tarifa", "Tarifa", "tariff"),
+            FieldSpec("fecha_inicio", "Fecha de inicio (dd-mm-aaaa)", "date"),
+            FieldSpec("fecha_fin", "Fecha de término (dd-mm-aaaa)", "date"),
             FieldSpec("cantidad_cupos", "Cantidad de cupos", "integer"),
-            FieldSpec("tarifa_congelada", "Tarifa congelada por día", "decimal"),
             FieldSpec("total_calculado", "Total calculado", "decimal"),
             FieldSpec(
                 "estado",
                 "Estado",
                 "choice",
                 default="CONFIRMADA",
-                choices=("CONFIRMADA", "MODIFICADA", "CANCELADA", "FINALIZADA"),
+                choices=(
+                    "CONFIRMADA",
+                    "POR CONFIRMAR",
+                    "MODIFICADA",
+                    "CANCELADA",
+                    "FINALIZADA",
+                ),
             ),
         ),
         list_rows=crud_reservas.listar_reservas,
@@ -159,7 +185,6 @@ MODULES = {
         id_field="id_tarifa",
         columns=(
             ColumnSpec("id_tarifa", "ID", 70),
-            ColumnSpec("id_servicio", "Servicio", 90),
             ColumnSpec("temporada", "Temporada", 150),
             ColumnSpec("precio_por_dia", "Precio por día", 140),
             ColumnSpec("fecha_inicio_vigencia", "Vigente desde", 140),
@@ -167,7 +192,6 @@ MODULES = {
             ColumnSpec("activa", "Activa", 90),
         ),
         fields=(
-            FieldSpec("id_servicio", "ID del servicio", "integer"),
             FieldSpec("temporada", "Temporada"),
             FieldSpec("precio_por_dia", "Precio por día", "decimal"),
             FieldSpec("fecha_inicio_vigencia", "Inicio de vigencia", "date"),
@@ -252,6 +276,7 @@ def _parse_field(
     field: FieldSpec,
     raw_value: str,
     role_ids_by_name: Mapping[str, int] | None = None,
+    option_ids_by_label: Mapping[str, int] | None = None,
 ) -> object:
     value = raw_value.strip()
     if not value:
@@ -269,6 +294,14 @@ def _parse_field(
         if result <= 0:
             raise ValueError(f"«{field.label}» debe ser mayor que cero.")
         return result
+    if field.kind == "nonnegative_integer":
+        try:
+            result = int(value)
+        except ValueError as exc:
+            raise ValueError(f"«{field.label}» debe ser un número entero.") from exc
+        if result < 0:
+            raise ValueError(f"«{field.label}» no puede ser negativo.")
+        return result
     if field.kind == "decimal":
         try:
             result = Decimal(value)
@@ -279,10 +312,10 @@ def _parse_field(
         return result
     if field.kind == "date":
         try:
-            return date.fromisoformat(value)
+            return datetime.strptime(value, "%d-%m-%Y").date()
         except ValueError as exc:
             raise ValueError(
-                f"«{field.label}» debe usar el formato AAAA-MM-DD."
+                f"«{field.label}» debe usar el formato dd-mm-aaaa."
             ) from exc
     if field.kind == "boolean":
         if value == "Sí":
@@ -298,6 +331,12 @@ def _parse_field(
         if role_ids_by_name is None or value not in role_ids_by_name:
             raise ValueError(f"Selecciona un rol existente para «{field.label}».")
         return role_ids_by_name[value]
+    if field.kind in {"client", "service", "tariff"}:
+        if option_ids_by_label is None or value not in option_ids_by_label:
+            if field.kind == "client":
+                raise ValueError("No se encontró un cliente con ese RUT.")
+            raise ValueError(f"Selecciona una opción válida para «{field.label}».")
+        return option_ids_by_label[value]
     if field.kind == "password":
         return value
     raise ValueError(f"Tipo de campo desconocido: {field.kind}.")
@@ -308,6 +347,8 @@ def _field_display_value(field: FieldSpec, value: object) -> str:
         return ""
     if field.kind == "boolean":
         return "Sí" if bool(value) else "No"
+    if field.kind == "date" and isinstance(value, date):
+        return value.strftime("%d-%m-%Y")
     return str(value)
 
 
@@ -587,6 +628,10 @@ class TurismoApp:
         spec = MODULES[self.current_module]
         role_ids_by_name: dict[str, int] = {}
         role_names_by_id: dict[int, str] = {}
+        option_ids_by_kind: dict[str, dict[str, int]] = {}
+        option_labels_by_kind: dict[str, dict[int, str]] = {}
+        tariff_rows_by_id: dict[int, Row] = {}
+        service_tariff_by_id: dict[int, int | None] = {}
         if any(field.kind == "role" for field in spec.fields):
             try:
                 roles = [
@@ -611,6 +656,95 @@ class TurismoApp:
                 )
                 return
 
+        if self.current_module == "reservas":
+            try:
+                clients = crud_clientes.listar_clientes(self.connection)
+                services = crud_servicios.listar_servicios(self.connection)
+                tariffs = crud_tarifas.listar_tarifas(self.connection)
+            except Error as exc:
+                messagebox.showerror(
+                    "No se pudieron cargar las reservas",
+                    str(exc),
+                    parent=self.root,
+                )
+                return
+
+            client_ids_by_label = {
+                str(row["documento"]): int(row["id_cliente"]) for row in clients
+            }
+            service_ids_by_label = {
+                f"{row['nombre']} ({row['capacidad_maxima']} cupos)": int(
+                    row["id_servicio"]
+                )
+                for row in services
+                if bool(row["activo"])
+            }
+            tariff_ids_by_label = {
+                (
+                    f"{row['temporada']} — "
+                    f"{row['precio_por_dia']}/día "
+                    f"({row['fecha_inicio_vigencia']} a "
+                    f"{row['fecha_fin_vigencia']})"
+                ): int(row["id_tarifa"])
+                for row in tariffs
+                if bool(row["activa"])
+            }
+            option_ids_by_kind = {
+                "client": client_ids_by_label,
+                "service": service_ids_by_label,
+                "tariff": tariff_ids_by_label,
+            }
+            option_labels_by_kind = {
+                "client": {
+                    option_id: label
+                    for label, option_id in client_ids_by_label.items()
+                },
+                "service": {
+                    option_id: label
+                    for label, option_id in service_ids_by_label.items()
+                },
+                "tariff": {
+                    option_id: label
+                    for label, option_id in tariff_ids_by_label.items()
+                },
+            }
+            tariff_rows_by_id = {
+                int(row["id_tarifa"]): row for row in tariffs
+            }
+            service_tariff_by_id = {
+                int(row["id_servicio"]): (
+                    int(row["id_tarifa"]) if row["id_tarifa"] is not None else None
+                )
+                for row in services
+            }
+
+        if self.current_module == "servicios":
+            try:
+                tariffs = crud_tarifas.listar_tarifas(self.connection)
+            except Error as exc:
+                messagebox.showerror(
+                    "No se pudieron cargar las tarifas",
+                    str(exc),
+                    parent=self.root,
+                )
+                return
+
+            tariff_ids_by_label = {
+                (
+                    f"{row['temporada']} — "
+                    f"{row['precio_por_dia']}/día "
+                    f"({row['fecha_inicio_vigencia']} a "
+                    f"{row['fecha_fin_vigencia']})"
+                ): int(row["id_tarifa"])
+                for row in tariffs
+                if bool(row["activa"])
+            }
+            option_ids_by_kind["tariff"] = tariff_ids_by_label
+            option_labels_by_kind["tariff"] = {
+                option_id: label
+                for label, option_id in tariff_ids_by_label.items()
+            }
+
         dialog = tk.Toplevel(self.root)
         dialog.title(f"{'Editar' if record else 'Nuevo'} · {spec.title}")
         dialog.geometry("560x760")
@@ -627,6 +761,9 @@ class TurismoApp:
             style="PageTitle.TLabel",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 18))
         variables: dict[str, tk.StringVar] = {}
+        widgets: dict[str, ttk.Widget] = {}
+        availability_var = tk.StringVar(value="Cupos disponibles: —")
+        available_cupos: int | None = None
 
         for row_index, field in enumerate(spec.fields, start=1):
             ttk.Label(
@@ -643,6 +780,12 @@ class TurismoApp:
                     if existing_value is not None
                     else ""
                 )
+            elif field.kind in {"client", "service", "tariff"}:
+                initial = (
+                    option_labels_by_kind[field.kind].get(int(existing_value), "")
+                    if existing_value is not None
+                    else ""
+                )
             else:
                 initial = _field_display_value(field, existing_value)
             variable = tk.StringVar(value=initial)
@@ -651,12 +794,52 @@ class TurismoApp:
             if field.kind == "boolean":
                 widget = ttk.Combobox(form, textvariable=variable, values=("Sí", "No"), state="readonly")
             elif field.kind == "choice":
-                widget = ttk.Combobox(form, textvariable=variable, values=field.choices, state="readonly")
+                choices = field.choices
+                if (
+                    self.current_module == "reservas"
+                    and field.key == "estado"
+                    and record is None
+                ):
+                    choices = ("CONFIRMADA", "POR CONFIRMAR")
+                widget = ttk.Combobox(
+                    form,
+                    textvariable=variable,
+                    values=choices,
+                    state="readonly",
+                )
             elif field.kind == "role":
                 widget = ttk.Combobox(
                     form,
                     textvariable=variable,
                     values=tuple(role_ids_by_name),
+                    state="readonly",
+                )
+            elif field.kind == "client":
+                widget = ttk.Entry(
+                    form,
+                    textvariable=variable,
+                    font=("Segoe UI", 10),
+                )
+            elif field.kind == "tariff":
+                if self.current_module == "servicios":
+                    widget = ttk.Combobox(
+                        form,
+                        textvariable=variable,
+                        values=tuple(option_ids_by_kind[field.kind]),
+                        state="readonly",
+                    )
+                else:
+                    widget = ttk.Entry(
+                        form,
+                        textvariable=variable,
+                        state="readonly",
+                        font=("Segoe UI", 10),
+                    )
+            elif field.kind == "service":
+                widget = ttk.Combobox(
+                    form,
+                    textvariable=variable,
+                    values=tuple(option_ids_by_kind[field.kind]),
                     state="readonly",
                 )
             elif field.kind == "password":
@@ -666,30 +849,199 @@ class TurismoApp:
                     show="*",
                     font=("Segoe UI", 10),
                 )
+            elif field.key in {"tarifa_congelada", "total_calculado"}:
+                widget = ttk.Entry(
+                    form,
+                    textvariable=variable,
+                    state="readonly",
+                    font=("Segoe UI", 10),
+                )
             else:
                 widget = ttk.Entry(form, textvariable=variable, font=("Segoe UI", 10))
             widget.grid(row=row_index, column=1, sticky="ew", pady=8)
+            widgets[field.key] = widget
+            if field.key == "cantidad_cupos":
+                ttk.Label(
+                    form,
+                    textvariable=availability_var,
+                    background=BACKGROUND,
+                    foreground=MUTED,
+                    font=("Segoe UI", 9),
+                ).grid(row=row_index, column=2, sticky="w", padx=(10, 0))
 
         form.columnconfigure(1, weight=1)
+        form.columnconfigure(2, weight=0)
         footer = ttk.Frame(form, style="App.TFrame")
-        footer.grid(row=len(spec.fields) + 1, column=0, columnspan=2, sticky="e", pady=(20, 0))
+        footer.grid(row=len(spec.fields) + 1, column=0, columnspan=3, sticky="e", pady=(20, 0))
         ttk.Button(footer, text="Cancelar", style="Secondary.TButton", command=dialog.destroy).pack(side="right")
+
+        if self.current_module == "reservas":
+            tariff_values_by_label = option_ids_by_kind["tariff"]
+
+            def parse_date(raw_value: str) -> date:
+                return datetime.strptime(raw_value, "%d-%m-%Y").date()
+
+            def selected_option_id(kind: str) -> int | None:
+                field_key = {
+                    "client": "id_cliente",
+                    "service": "id_servicio",
+                    "tariff": "id_tarifa",
+                }[kind]
+                label = variables[field_key].get()
+                return option_ids_by_kind[kind].get(label)
+
+            def update_tariff_details() -> None:
+                tariff_id = selected_option_id("tariff")
+                if tariff_id is None:
+                    variables["total_calculado"].set("")
+                    return
+                tariff = tariff_rows_by_id[tariff_id]
+                price = Decimal(str(tariff["precio_por_dia"]))
+                try:
+                    cupos = int(variables["cantidad_cupos"].get())
+                    if cupos <= 0:
+                        raise ValueError
+                    variables["total_calculado"].set(str(price * cupos))
+                except (ValueError, InvalidOperation):
+                    variables["total_calculado"].set("")
+
+            def update_availability() -> None:
+                nonlocal available_cupos
+                service_id = selected_option_id("service")
+                if service_id is None:
+                    available_cupos = None
+                    availability_var.set("Cupos disponibles: selecciona un servicio")
+                    return
+                try:
+                    start = parse_date(variables["fecha_inicio"].get())
+                    end = parse_date(variables["fecha_fin"].get())
+                    available = crud_reservas.obtener_cupos_disponibles(
+                        self.connection,
+                        service_id,
+                        start,
+                        end,
+                        int(record["id_reserva"]) if record is not None else None,
+                    )
+                    available_cupos = available
+                    availability_var.set(f"Cupos disponibles: {available}")
+                except (Error, LookupError):
+                    available_cupos = None
+                    availability_var.set("Cupos disponibles: no se pudo consultar")
+                except ValueError:
+                    available_cupos = None
+                    availability_var.set("Cupos disponibles: fechas inválidas")
+
+            def validate_cupos(raw_value: str) -> bool:
+                if raw_value == "":
+                    return True
+                try:
+                    cupos = int(raw_value)
+                except ValueError:
+                    return False
+                if cupos < 1:
+                    return False
+                return available_cupos is None or cupos <= available_cupos
+
+            cupos_widget = widgets["cantidad_cupos"]
+            cupos_widget.configure(
+                validate="key",
+                validatecommand=(self.root.register(validate_cupos), "%P"),
+            )
+
+            def refresh_tariff() -> None:
+                service_id = selected_option_id("service")
+                if service_id is None:
+                    variables["id_tarifa"].set("")
+                    update_tariff_details()
+                    update_availability()
+                    return
+
+                assigned_tariff_id = service_tariff_by_id.get(service_id)
+                selected_label = ""
+                if assigned_tariff_id is not None:
+                    selected_label = next(
+                        (
+                            label
+                            for label, tariff_id in tariff_values_by_label.items()
+                            if tariff_id == assigned_tariff_id
+                        ),
+                        "",
+                    )
+
+                variables["id_tarifa"].set(selected_label)
+                update_tariff_details()
+                update_availability()
+
+            variables["id_servicio"].trace_add(
+                "write",
+                lambda *_args: refresh_tariff(),
+            )
+            widgets["id_servicio"].bind(
+                "<<ComboboxSelected>>",
+                lambda _event: refresh_tariff(),
+            )
+            variables["fecha_inicio"].trace_add(
+                "write",
+                lambda *_args: refresh_tariff(),
+            )
+            variables["fecha_fin"].trace_add(
+                "write",
+                lambda *_args: refresh_tariff(),
+            )
+            variables["cantidad_cupos"].trace_add(
+                "write",
+                lambda *_args: update_tariff_details(),
+            )
+            variables["id_tarifa"].trace_add(
+                "write",
+                lambda *_args: update_tariff_details(),
+            )
+            refresh_tariff()
 
         def save() -> None:
             try:
                 values = {
                     field.key: _parse_field(
-                        field, variables[field.key].get(), role_ids_by_name
+                        field,
+                        variables[field.key].get(),
+                        role_ids_by_name,
+                        option_ids_by_kind.get(field.kind),
                     )
                     for field in spec.fields
                     if field.kind != "password"
                 }
                 if self.current_module == "reservas":
+                    if values["fecha_fin"] < values["fecha_inicio"]:
+                        raise ValueError(
+                            "La fecha final no puede ser anterior a la fecha inicial."
+                        )
+                    available = crud_reservas.obtener_cupos_disponibles(
+                        self.connection,
+                        int(values["id_servicio"]),
+                        values["fecha_inicio"],
+                        values["fecha_fin"],
+                        int(record["id_reserva"]) if record is not None else None,
+                    )
+                    if int(values["cantidad_cupos"]) > available:
+                        raise ValueError(
+                            f"Solo quedan {available} cupos disponibles."
+                        )
+                    selected_tariff = tariff_rows_by_id[int(values["id_tarifa"])]
+                    price = Decimal(str(selected_tariff["precio_por_dia"]))
+                    values["tarifa_congelada"] = price
+                    values["total_calculado"] = (
+                        price * int(values["cantidad_cupos"])
+                    )
                     values["id_empleado"] = (
                         int(record["id_empleado"])
                         if record is not None
                         else int(self.employee["id_empleado"])
                     )
+                if self.current_module == "servicios":
+                    if values["cupos_disponibles"] > values["capacidad_maxima"]:
+                        raise ValueError(
+                            "Los cupos disponibles no pueden superar la capacidad máxima."
+                        )
                 if self.current_module == "usuarios":
                     password = variables["password"].get()
                     confirmation = variables["confirm_password"].get()

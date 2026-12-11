@@ -136,16 +136,32 @@ def test_reservas_crud_generates_trace_code_and_preserves_decimal_dates():
         "tarifa_congelada": Decimal("12.50"),
         "total_calculado": Decimal("50.00"),
         "estado": "CONFIRMADA",
+        "cliente_nombre": "Ana Pérez",
+        "servicio_nombre": "Senderismo",
+        "tarifa_nombre": "Alta Verano - 45000/día",
+        "empleado_nombre": "Luis Rojas",
     }
-    connection = FakeConnection(reservation, [reservation])
+    connection = FakeConnection(
+        {"cupos_disponibles": 20},
+        [reservation],
+    )
     create_values = {
         key: value
         for key, value in reservation.items()
-        if key not in {"id_reserva", "codigo_trazabilidad", "estado"}
+        if key
+        not in {
+            "id_reserva",
+            "codigo_trazabilidad",
+            "estado",
+            "cliente_nombre",
+            "servicio_nombre",
+            "tarifa_nombre",
+            "empleado_nombre",
+        }
     }
 
     assert crud_reservas.crear_reserva(connection, **create_values) == 41
-    query, params, _ = _last_query(connection)
+    query, params, _ = connection.queries[-2]
     assert "INSERT INTO reservas" in query
     assert str(UUID(params[0])) == params[0]
     assert params[1:] == (
@@ -160,8 +176,13 @@ def test_reservas_crud_generates_trace_code_and_preserves_decimal_dates():
         Decimal("50.00"),
         "CONFIRMADA",
     )
+    connection.one_row = reservation
     assert crud_reservas.obtener_reserva(connection, 41) == reservation
     assert crud_reservas.listar_reservas(connection) == [reservation]
+    query, _, _ = _last_query(connection)
+    assert "CONCAT(c.nombre, ' ', c.apellido) AS cliente_nombre" in query
+    assert "s.nombre AS servicio_nombre" in query
+    assert "e.nombre, ' ', e.apellido" in query
 
     update_values = {
         "id_cliente": 2,
@@ -241,31 +262,113 @@ def test_reservas_search_filters_and_cancellation():
         )
 
 
+def test_reservas_available_seats_exclude_current_reservation():
+    connection = FakeConnection({"cupos_disponibles": 7})
+
+    assert crud_reservas.obtener_cupos_disponibles(
+        connection,
+        3,
+        date(2026, 12, 10),
+        date(2026, 12, 12),
+        41,
+    ) == 7
+    query, params, _ = _last_query(connection)
+    assert "SELECT cupos_disponibles" in query
+    assert "FROM servicios_turisticos" in query
+    assert params == (3,)
+
+
+def test_actualizar_reserva_adjusts_service_cupos_by_difference():
+    reservation = {
+        "id_reserva": 41,
+        "id_cliente": 2,
+        "id_servicio": 3,
+        "id_tarifa": 4,
+        "id_empleado": 5,
+        "fecha_inicio": date(2026, 12, 10),
+        "fecha_fin": date(2026, 12, 12),
+        "cantidad_cupos": 2,
+        "tarifa_congelada": Decimal("12.50"),
+        "total_calculado": Decimal("50.00"),
+        "estado": "CONFIRMADA",
+    }
+    connection = FakeConnection(reservation)
+
+    assert crud_reservas.actualizar_reserva(
+        connection,
+        41,
+        id_cliente=2,
+        id_servicio=3,
+        id_tarifa=4,
+        id_empleado=5,
+        fecha_inicio=date(2026, 12, 10),
+        fecha_fin=date(2026, 12, 12),
+        cantidad_cupos=4,
+        tarifa_congelada=Decimal("12.50"),
+        total_calculado=Decimal("100.00"),
+        estado="MODIFICADA",
+    ) == reservation
+
+    service_query, service_params, _ = connection.queries[-2]
+    assert "cupos_disponibles = cupos_disponibles - %s" in service_query
+    assert service_params == (2, 3, 2)
+
+
 def test_servicios_crud_handles_active_flag_and_capacity():
     service = {
         "id_servicio": 41,
         "nombre": "Senderismo",
+        "descripcion": "Recorrido guiado por el parque.",
+        "tarifa": "Alta Verano - 45000/día",
+        "id_tarifa": 1,
         "capacidad_maxima": 12,
+        "cupos_disponibles": 10,
         "activo": True,
     }
     connection = FakeConnection(service, [service])
 
-    assert crud_servicios.crear_servicio(connection, "Senderismo", 12) == 41
+    assert crud_servicios.crear_servicio(
+        connection,
+        "Senderismo",
+        "Recorrido guiado por el parque.",
+        12,
+        10,
+        id_tarifa=1,
+    ) == 41
     query, params, _ = _last_query(connection)
     assert "INSERT INTO servicios_turisticos" in query
-    assert params == ("Senderismo", 12, True)
+    assert params == (
+        "Senderismo",
+        "Recorrido guiado por el parque.",
+        12,
+        10,
+        True,
+        1,
+    )
     assert crud_servicios.obtener_servicio(connection, 41) == service
     assert crud_servicios.listar_servicios(connection) == [service]
 
     update_values = {
         "nombre": "Senderismo avanzado",
+        "descripcion": "Recorrido avanzado por el parque.",
+        "id_tarifa": 1,
         "capacidad_maxima": 10,
+        "cupos_disponibles": 8,
         "activo": False,
     }
     assert crud_servicios.actualizar_servicio(connection, 41, **update_values) == service
-    query, params, _ = connection.queries[-2]
-    assert "SET nombre = %s, capacidad_maxima = %s, activo = %s" in query
-    assert params == (*update_values.values(), 41)
+    service_query, service_params, _ = connection.queries[-2]
+    assert "descripcion = %s" in service_query
+    assert "cupos_disponibles = %s" in service_query
+    assert service_params == (
+        "Senderismo avanzado",
+        "Recorrido avanzado por el parque.",
+        10,
+        8,
+        False,
+        1,
+        41,
+    )
 
     crud_servicios.eliminar_servicio(connection, 41)
     _assert_missing_update_and_delete(
@@ -280,7 +383,6 @@ def test_servicios_crud_handles_active_flag_and_capacity():
 def test_tarifas_crud_keeps_decimal_and_validity_dates():
     tariff = {
         "id_tarifa": 41,
-        "id_servicio": 3,
         "temporada": "Verano",
         "precio_por_dia": Decimal("99.90"),
         "fecha_inicio_vigencia": date(2026, 12, 1),
@@ -296,7 +398,6 @@ def test_tarifas_crud_keeps_decimal_and_validity_dates():
     query, params, _ = _last_query(connection)
     assert "INSERT INTO tarifas" in query
     assert params == (
-        3,
         "Verano",
         Decimal("99.90"),
         date(2026, 12, 1),
@@ -309,7 +410,7 @@ def test_tarifas_crud_keeps_decimal_and_validity_dates():
     update_values = dict(create_values, activa=False)
     assert crud_tarifas.actualizar_tarifa(connection, 41, **update_values) == tariff
     query, params, _ = connection.queries[-2]
-    assert "SET id_servicio = %s, temporada = %s" in query
+    assert "SET temporada = %s, precio_por_dia = %s" in query
     assert params == (*update_values.values(), 41)
 
     crud_tarifas.eliminar_tarifa(connection, 41)

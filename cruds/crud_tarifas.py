@@ -16,7 +16,6 @@ from cruds._db import (
 
 def crear_tarifa(
     connection: MySQLConnection,
-    id_servicio: int,
     temporada: str,
     precio_por_dia: Decimal,
     fecha_inicio_vigencia: date,
@@ -27,13 +26,12 @@ def crear_tarifa(
         connection,
         """
         INSERT INTO tarifas (
-            id_servicio, temporada, precio_por_dia,
+            temporada, precio_por_dia,
             fecha_inicio_vigencia, fecha_fin_vigencia, activa
         )
-        VALUES (%s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s)
         """,
         (
-            id_servicio,
             temporada,
             precio_por_dia,
             fecha_inicio_vigencia,
@@ -59,7 +57,6 @@ def listar_tarifas(connection: MySQLConnection) -> list[Row]:
 def actualizar_tarifa(
     connection: MySQLConnection,
     id_tarifa: int,
-    id_servicio: int,
     temporada: str,
     precio_por_dia: Decimal,
     fecha_inicio_vigencia: date,
@@ -70,12 +67,11 @@ def actualizar_tarifa(
         connection,
         """
         UPDATE tarifas
-        SET id_servicio = %s, temporada = %s, precio_por_dia = %s,
+        SET temporada = %s, precio_por_dia = %s,
             fecha_inicio_vigencia = %s, fecha_fin_vigencia = %s, activa = %s
         WHERE id_tarifa = %s
         """,
         (
-            id_servicio,
             temporada,
             precio_por_dia,
             fecha_inicio_vigencia,
