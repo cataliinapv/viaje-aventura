@@ -36,3 +36,4 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.log
+puente_gemini.py
