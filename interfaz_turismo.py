@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import messagebox, ttk
 import tkinter as tk
 from typing import Literal
 
@@ -97,6 +97,7 @@ MODULES = {
         columns=(
             ColumnSpec("codigo", "Código", 230),
             ColumnSpec("documento", "Documento", 130),
+            ColumnSpec("usuario", "Usuario", 150),
             ColumnSpec("nombre", "Nombre", 150),
             ColumnSpec("apellido", "Apellido", 150),
             ColumnSpec("activo", "Activo", 90),
@@ -107,10 +108,13 @@ MODULES = {
         ),
         fields=(
             FieldSpec("documento", "Documento"),
+            FieldSpec("usuario", "Nombre de usuario", required=False),
             FieldSpec("nombre", "Nombre", "person_name"),
             FieldSpec("apellido", "Apellido", "person_name"),
             FieldSpec("correo", "Correo", "email"),
             FieldSpec("telefono", "Teléfono", "phone", required=False),
+            FieldSpec("password", "Contraseña", "password", required=False),
+            FieldSpec("confirm_password", "Confirmar contraseña", "password", required=False),
             FieldSpec("activo", "Activo", "boolean", default=True),
         ),
         list_rows=crud_clientes.listar_clientes,
@@ -220,6 +224,7 @@ MODULES = {
             ColumnSpec("fecha_inicio", "Inicio", 110),
             ColumnSpec("fecha_fin", "Término", 110),
             ColumnSpec("cupos_por_fecha", "Cupos por fecha", 220),
+            ColumnSpec("cantidad_menores", "Menores", 90),
             ColumnSpec("total_calculado", "Total", 110),
             ColumnSpec("estado", "Estado", 125),
         ),
@@ -231,6 +236,12 @@ MODULES = {
             FieldSpec("fecha_inicio", "Fecha de inicio (dd-mm-aaaa)", "date"),
             FieldSpec("fecha_fin", "Fecha de término (opcional)", "date", required=False),
             FieldSpec("cantidad_cupos", "Cupos por día (base)", "integer"),
+            FieldSpec("cantidad_menores", "Cantidad de menores", "nonnegative_integer"),
+            FieldSpec(
+                "detalles_pasajeros",
+                "Datos de pasajeros (opcional, uno por línea)",
+                required=False,
+            ),
             FieldSpec("total_calculado", "Total: tarifa diaria x cupos de cada fecha", "decimal"),
             FieldSpec(
                 "estado",
@@ -338,6 +349,11 @@ ROLE_PERMISSIONS: dict[str, dict[str, frozenset[str]]] = {
     "SUPERVISOR": {
         module: _ALL_ACTIONS
         for module in ("clientes", "servicios", "paquetes", "destinos", "reservas", "tarifas")
+    },
+    "CLIENTE": {
+        "reservas": frozenset({"view", "create"}),
+        "servicios": frozenset({"view"}),
+        "paquetes": frozenset({"view"}),
     },
 }
 
@@ -449,6 +465,20 @@ def _field_display_value(field: FieldSpec, value: object) -> str:
     return str(value)
 
 
+def _servicio_utilizable(service: Row) -> bool:
+    start = service.get("fecha_inicio_disponibilidad")
+    end = service.get("fecha_fin_disponibilidad")
+    return bool(
+        service.get("activo")
+        and service.get("id_tarifa") is not None
+        and bool(service.get("tarifa_activa"))
+        and service.get("destinos")
+        and isinstance(start, date)
+        and isinstance(end, date)
+        and start <= end
+    )
+
+
 class TurismoApp:
     def __init__(
         self,
@@ -466,7 +496,7 @@ class TurismoApp:
         if not self.permissions:
             raise ValueError(f"El rol «{self.role}» no tiene permisos configurados.")
         self.on_logout = on_logout
-        self.current_module = "clientes"
+        self.current_module = "reservas" if self.role == "CLIENTE" else "clientes"
         self.tree: ttk.Treeview | None = None
         self.records_by_id: dict[int, Row] = {}
         self.all_rows: list[Row] = []
@@ -584,6 +614,12 @@ class TurismoApp:
                 style="Primary.TButton",
                 command=self._new_record,
             ).pack(side="left")
+        ttk.Button(
+            actions,
+            text="Ver detalle",
+            style="Secondary.TButton",
+            command=self._view_record,
+        ).pack(side="left", padx=(9, 0))
         if self._can("edit"):
             ttk.Button(
                 actions,
@@ -839,11 +875,19 @@ class TurismoApp:
             return
         spec = MODULES[self.current_module]
         try:
+            if self.current_module in {"servicios", "reservas", "paquetes"}:
+                crud_servicios.desactivar_servicios_incompletos(self.connection)
             rows = spec.list_rows(self.connection)
         except Error as exc:
             messagebox.showerror("Error de MySQL", str(exc), parent=self.root)
             return
 
+        if self.role == "CLIENTE" and self.current_module == "reservas":
+            rows = [
+                row
+                for row in rows
+                if int(row.get("id_cliente", -1)) == int(self.employee["id_cliente"])
+            ]
         self.all_rows = rows
         self._apply_filters()
 
@@ -1059,6 +1103,96 @@ class TurismoApp:
             return
         self._open_form(record)
 
+    def _view_record(self) -> None:
+        record = self._selected_record()
+        if record is None:
+            messagebox.showinfo(
+                "Ver detalle",
+                "Selecciona un registro de la tabla.",
+                parent=self.root,
+            )
+            return
+
+        spec = MODULES[self.current_module]
+        detail = tk.Toplevel(self.root)
+        detail.title(f"Detalle de {spec.title.lower()}")
+        detail.geometry("760x560")
+        detail.minsize(600, 420)
+        detail.configure(background=BACKGROUND)
+        detail.transient(self.root)
+        detail.grab_set()
+
+        container = ttk.Frame(detail, style="App.TFrame", padding=(24, 20))
+        container.pack(fill="both", expand=True)
+        ttk.Label(
+            container,
+            text=f"Detalle de {spec.title.lower()}",
+            style="PageTitle.TLabel",
+        ).pack(anchor="w", pady=(0, 16))
+
+        text_frame = ttk.Frame(container, style="App.TFrame")
+        text_frame.pack(fill="both", expand=True)
+        detail_text = tk.Text(
+            text_frame,
+            wrap="word",
+            background=PANEL,
+            foreground=TEXT,
+            relief="flat",
+            font=("Segoe UI", 10),
+        )
+        detail_scroll = ttk.Scrollbar(
+            text_frame, orient="vertical", command=detail_text.yview
+        )
+        detail_text.pack(side="left", fill="both", expand=True)
+        detail_scroll.pack(side="right", fill="y")
+        detail_text.configure(yscrollcommand=detail_scroll.set)
+
+        values_by_key = {
+            column.key: (column.label, record.get(column.key))
+            for column in spec.columns
+        }
+        if self.current_module == "reservas":
+            passenger_details = record.get("detalles_pasajeros") or "Sin datos adicionales"
+            try:
+                passenger_rows = crud_reservas.obtener_info_cupos(
+                    self.connection, int(record["id_reserva"])
+                )
+                if passenger_rows:
+                    passenger_details = "\n".join(
+                        f"Cupo {row['numero_cupo']}: "
+                        f"{row.get('nombre') or '(sin nombre)'} "
+                        f"{row.get('apellido') or '(sin apellido)'} · "
+                        f"RUT: {row.get('documento') or '(sin RUT)'}"
+                        for row in passenger_rows
+                    )
+            except Error as exc:
+                passenger_details = f"No se pudo cargar la información: {exc}"
+            values_by_key.update(
+                {
+                    "cantidad_cupos": ("Cupos base por día", record.get("cantidad_cupos")),
+                    "detalles_pasajeros": (
+                        "Datos de pasajeros",
+                        passenger_details,
+                    ),
+                    "tarifa_congelada": ("Tarifa congelada", record.get("tarifa_congelada")),
+                }
+            )
+        for key, (label, value) in values_by_key.items():
+            display = self._display_value(value)
+            if key == "cupos_por_fecha" and display != "—":
+                display = display.replace(", ", "\n")
+            detail_text.insert("end", f"{label}\n", ("label",))
+            detail_text.insert("end", f"{display}\n\n")
+        detail_text.tag_configure("label", font=("Segoe UI", 10, "bold"), foreground=PINE)
+        detail_text.configure(state="disabled")
+
+        ttk.Button(
+            container,
+            text="Cerrar",
+            style="Secondary.TButton",
+            command=detail.destroy,
+        ).pack(anchor="e", pady=(16, 0))
+
     def _delete_record(self) -> None:
         if not self._can("delete"):
             return
@@ -1190,7 +1324,35 @@ class TurismoApp:
 
             client_ids_by_label = {
                 str(row["documento"]): int(row["id_cliente"]) for row in clients
-                if bool(row["activo"]) or (record is not None and int(row["id_cliente"]) == int(record.get("id_cliente", -1)))
+                if bool(row["activo"])
+                and (
+                    self.role != "CLIENTE"
+                    or int(row["id_cliente"]) == int(self.employee["id_cliente"])
+                )
+                or (
+                    record is not None
+                    and int(row["id_cliente"]) == int(record.get("id_cliente", -1))
+                )
+            }
+            service_rows_by_id = {
+                int(row["id_servicio"]): row for row in services
+            }
+            usable_service_ids = {
+                int(row["id_servicio"])
+                for row in services
+                if _servicio_utilizable(row)
+            }
+            packages = [
+                package
+                for package in packages
+                if package_services_by_id.get(int(package["id_paquete"]))
+                and all(
+                    int(item["id_servicio"]) in usable_service_ids
+                    for item in package_services_by_id[int(package["id_paquete"])]
+                )
+            ]
+            package_rows_by_id = {
+                int(package["id_paquete"]): package for package in packages
             }
             service_ids_by_label = {
                 (
@@ -1203,17 +1365,10 @@ class TurismoApp:
                     row["id_servicio"]
                 )
                 for row in services
-                if bool(row["activo"])
-                or (
-                    record is not None
-                    and int(row["id_servicio"]) == int(record.get("id_servicio", -1))
-                )
-            }
-            service_rows_by_id = {
-                int(row["id_servicio"]): row for row in services
+                if int(row["id_servicio"]) in usable_service_ids
             }
             package_ids_by_label = {
-                f"{row['nombre']} · {row['total_diario_con_descuento']} CLP/día": int(
+                f"{row['nombre']} · $ {Decimal(str(row['total_diario_con_descuento'])):,.0f} CLP/día".replace(",", "."): int(
                     row["id_paquete"]
                 )
                 for row in packages
@@ -1327,8 +1482,7 @@ class TurismoApp:
                     }
                 servicios_disponibles = [
                     row for row in servicios_disponibles
-                    if bool(row["activo"])
-                    or int(row["id_servicio"]) in servicios_en_paquete
+                    if _servicio_utilizable(row)
                 ]
             except Error as exc:
                 messagebox.showerror(
@@ -1348,8 +1502,21 @@ class TurismoApp:
         dialog.transient(self.root)
         dialog.grab_set()
 
-        form = ttk.Frame(dialog, style="App.TFrame", padding=(24, 20))
-        form.pack(fill="both", expand=True)
+        footer = ttk.Frame(dialog, style="App.TFrame", padding=(24, 10))
+        footer.pack(side="bottom", fill="x")
+
+        form_area = ttk.Frame(dialog, style="App.TFrame")
+        form_area.pack(fill="both", expand=True)
+        canvas = tk.Canvas(form_area, background=BACKGROUND, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(form_area, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        form = ttk.Frame(canvas, style="App.TFrame", padding=(24, 20))
+        form_window = canvas.create_window(0, 0, window=form, anchor="nw")
+        form.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(form_window, width=event.width))
         ttk.Label(
             form,
             text=f"{'Editar' if record else 'Nuevo'} {spec.title.lower()}",
@@ -1361,6 +1528,8 @@ class TurismoApp:
         available_cupos: int | None = None
         cupos_reservados_por_fecha: dict[date, int] = {}
         cupos_por_fecha_fijados: set[date] = set()
+        cupos_personalizados_por_fecha: set[date] = set()
+        pasajeros_por_cupo: list[dict[str, str]] = []
         if self.current_module == "reservas" and record is not None:
             try:
                 cupos_reservados_por_fecha = crud_reservas.obtener_cupos_reservados_por_fecha(
@@ -1374,97 +1543,317 @@ class TurismoApp:
                 )
                 return
             cupos_por_fecha_fijados.update(cupos_reservados_por_fecha)
+            cupos_personalizados_por_fecha.update(cupos_reservados_por_fecha)
+            try:
+                pasajeros_por_cupo = [
+                    {
+                        "nombre": str(row.get("nombre") or ""),
+                        "apellido": str(row.get("apellido") or ""),
+                        "documento": str(row.get("documento") or ""),
+                    }
+                    for row in crud_reservas.obtener_info_cupos(
+                        self.connection, int(record["id_reserva"])
+                    )
+                ]
+            except Error as exc:
+                messagebox.showerror("No se pudo cargar la información de cupos", str(exc), parent=self.root)
+                return
 
         def add_reservation_day() -> None:
             try:
+                start_date = datetime.strptime(
+                    variables["fecha_inicio"].get().strip(), "%d-%m-%Y"
+                ).date()
                 end_raw = variables["fecha_fin"].get().strip()
                 end_date = (
                     datetime.strptime(end_raw, "%d-%m-%Y").date()
                     if end_raw
-                    else datetime.strptime(
-                        variables["fecha_inicio"].get(), "%d-%m-%Y"
-                    ).date()
+                    else start_date
                 )
+                if end_date < start_date:
+                    raise ValueError
             except ValueError:
                 messagebox.showerror(
                     "Fecha inválida",
-                    "Ingresa primero una fecha de término válida.",
+                    "Ingresa un rango válido de fechas de inicio y término.",
                     parent=dialog,
                 )
                 return
-            service_label = variables["id_servicio"].get()
-            service_id = option_ids_by_kind.get("service", {}).get(service_label)
-            if service_id is None:
+            try:
+                service_ids = selected_reservation_services()
+                availability = reservation_availability(service_ids, start_date, end_date)
+            except (Error, LookupError, ValueError) as exc:
+                messagebox.showerror("No se pudieron consultar los cupos", str(exc), parent=dialog)
+                return
+
+            common_dates = set.intersection(*(set(days) for days in availability.values()))
+            dates = sorted(common_dates)
+            if not dates:
                 messagebox.showinfo(
-                    "Selecciona un servicio",
-                    "Selecciona un servicio antes de agregar días para poder revisar sus cupos.",
+                    "Sin fechas disponibles",
+                    "Los servicios seleccionados no tienen fechas disponibles en común.",
                     parent=dialog,
                 )
                 return
-            added_date = end_date + timedelta(days=1)
-            capacity: int | None = None
-            if service_id is not None and service_id in service_rows_by_id:
-                service_end = service_rows_by_id[service_id][
-                    "fecha_fin_disponibilidad"
-                ]
-                if added_date > service_end:
-                    messagebox.showinfo(
-                        "Fin del rango del servicio",
-                        f"El servicio termina el {service_end:%d-%m-%Y}; "
-                        "no puedes agregar un día fuera de ese rango.",
-                        parent=dialog,
-                    )
-                    return
-                capacity = int(service_rows_by_id[service_id]["capacidad_maxima"])
-            if service_id is not None:
-                try:
-                    available = int(
-                        crud_reservas.obtener_disponibilidad_por_fecha(
-                            self.connection,
-                            service_id,
-                            added_date,
-                            added_date,
-                            int(record["id_reserva"]) if record is not None else None,
-                            validar_paquete=False,
-                        )[0]["cupos_disponibles"]
-                    )
-                except (Error, LookupError, ValueError) as exc:
-                    messagebox.showerror("No se pudo consultar el día", str(exc), parent=dialog)
-                    return
-                max_cupos = (
-                    available
-                    if variables["estado"].get() == "CONFIRMADA"
-                    else capacity
-                )
-                if max_cupos is None or max_cupos < 1:
-                    messagebox.showinfo(
-                        "Sin cupos disponibles",
-                        f"No quedan cupos para el {added_date:%d-%m-%Y}.",
-                        parent=dialog,
-                    )
-                    return
-                try:
-                    default_cupos = max(
-                        1, min(int(variables["cantidad_cupos"].get()), max_cupos)
-                    )
-                except ValueError:
-                    default_cupos = 1
-                selected_cupos = simpledialog.askinteger(
-                    "Cupos para el día",
-                    f"¿Cuántos cupos reservas para el {added_date:%d-%m-%Y}?\n"
-                    f"Disponibles: {available}",
-                    parent=dialog,
-                    minvalue=1,
-                    maxvalue=max_cupos,
-                    initialvalue=default_cupos,
-                )
-                if selected_cupos is None:
-                    return
-                cupos_reservados_por_fecha[added_date] = selected_cupos
-                cupos_por_fecha_fijados.add(added_date)
-            variables["fecha_fin"].set(
-                added_date.strftime("%d-%m-%Y")
+            selector = tk.Toplevel(dialog)
+            selector.title("Seleccionar días y cupos")
+            selector.geometry("760x620")
+            selector.minsize(620, 420)
+            selector.configure(background=BACKGROUND)
+            selector.transient(dialog)
+            selector.grab_set()
+            outer = ttk.Frame(selector, style="App.TFrame", padding=(20, 16))
+            outer.pack(fill="both", expand=True)
+            ttk.Label(
+                outer,
+                text="Selecciona los días de la reserva",
+                style="PageTitle.TLabel",
+            ).pack(anchor="w")
+            ttk.Label(
+                outer,
+                text=(
+                    f"Rango disponible: {start_date:%d-%m-%Y} a {end_date:%d-%m-%Y}. "
+                    "El cupo del paquete corresponde al menor cupo de sus servicios."
+                ),
+                style="PageSubtitle.TLabel",
+                wraplength=680,
+                justify="left",
+            ).pack(anchor="w", pady=(4, 12))
+
+            list_area = ttk.Frame(outer, style="App.TFrame")
+            list_area.pack(fill="both", expand=True)
+            list_canvas = tk.Canvas(list_area, background=BACKGROUND, highlightthickness=0)
+            list_scroll = ttk.Scrollbar(list_area, orient="vertical", command=list_canvas.yview)
+            rows_frame = ttk.Frame(list_canvas, style="App.TFrame")
+            rows_window = list_canvas.create_window(0, 0, window=rows_frame, anchor="nw")
+            rows_frame.bind(
+                "<Configure>",
+                lambda _event: list_canvas.configure(scrollregion=list_canvas.bbox("all")),
             )
+            list_canvas.bind(
+                "<Configure>",
+                lambda event: list_canvas.itemconfigure(rows_window, width=event.width),
+            )
+            list_canvas.configure(yscrollcommand=list_scroll.set)
+            list_canvas.pack(side="left", fill="both", expand=True)
+            list_scroll.pack(side="right", fill="y")
+
+            selected_vars: dict[date, tk.BooleanVar] = {}
+            amount_vars: dict[date, tk.StringVar] = {}
+            max_by_date: dict[date, int] = {}
+            try:
+                base_amount = int(variables["cantidad_cupos"].get() or 1)
+            except ValueError:
+                base_amount = 1
+            has_existing_selection = bool(cupos_reservados_por_fecha)
+            for row_index, current_date in enumerate(dates):
+                available = min(days[current_date] for days in availability.values())
+                max_cupos = available
+                max_by_date[current_date] = max_cupos
+                is_selected = (
+                    current_date in cupos_reservados_por_fecha
+                    if has_existing_selection
+                    else max_cupos > 0
+                )
+                selected_var = tk.BooleanVar(value=is_selected)
+                amount_var = tk.StringVar(
+                    value=str(
+                        max(
+                            1,
+                            min(
+                                int(cupos_reservados_por_fecha.get(current_date, base_amount)),
+                                max_cupos,
+                            ),
+                        )
+                        if max_cupos > 0
+                        else 0
+                    )
+                )
+                selected_vars[current_date] = selected_var
+                amount_vars[current_date] = amount_var
+                ttk.Checkbutton(
+                    rows_frame,
+                    text=current_date.strftime("%d-%m-%Y"),
+                    variable=selected_var,
+                ).grid(row=row_index, column=0, sticky="w", padx=(4, 12), pady=5)
+                ttk.Label(
+                    rows_frame,
+                    text=(
+                        f"{available} cupos disponibles ("
+                        + ", ".join(
+                            f"{service_rows_by_id[service_id]['nombre']}: "
+                            f"{days[current_date]}"
+                            for service_id, days in availability.items()
+                        )
+                        + ")"
+                    ),
+                    background=BACKGROUND,
+                    foreground=MUTED,
+                    wraplength=340,
+                    justify="left",
+                ).grid(row=row_index, column=1, sticky="w", padx=(0, 16), pady=5)
+                ttk.Label(
+                    rows_frame,
+                    text="Cupos a reservar",
+                    background=BACKGROUND,
+                    foreground=TEXT,
+                ).grid(row=row_index, column=2, sticky="e", padx=(0, 6), pady=5)
+                amount_spinbox = ttk.Spinbox(
+                    rows_frame,
+                    from_=1,
+                    to=max(max_cupos, 1),
+                    textvariable=amount_var,
+                    width=8,
+                    state="normal" if max_cupos > 0 else "disabled",
+                )
+                amount_spinbox.configure(
+                    validate="key",
+                    validatecommand=(
+                        self.root.register(
+                            lambda proposed, maximum=max_cupos: (
+                                proposed == ""
+                                or (proposed.isdigit() and int(proposed) <= maximum)
+                            )
+                        ),
+                        "%P",
+                    ),
+                )
+                amount_spinbox.grid(row=row_index, column=3, sticky="w", pady=5)
+
+            def apply_selection() -> None:
+                selected: dict[date, int] = {}
+                for current_date in dates:
+                    if not selected_vars[current_date].get():
+                        continue
+                    try:
+                        amount = int(amount_vars[current_date].get())
+                    except ValueError:
+                        messagebox.showerror(
+                            "Cupos inválidos",
+                            f"Ingresa una cantidad válida para {current_date:%d-%m-%Y}.",
+                            parent=selector,
+                        )
+                        return
+                    if amount < 1 or amount > max_by_date[current_date]:
+                        messagebox.showerror(
+                            "Cupos inválidos",
+                            f"Para {current_date:%d-%m-%Y} puedes reservar entre 1 y "
+                            f"{max_by_date[current_date]} cupos.",
+                            parent=selector,
+                        )
+                        return
+                    selected[current_date] = amount
+                if not selected:
+                    messagebox.showinfo(
+                        "Selecciona al menos un día",
+                        "Marca al menos una fecha para guardar la reserva.",
+                        parent=selector,
+                    )
+                    return
+                cupos_reservados_por_fecha.clear()
+                cupos_reservados_por_fecha.update(selected)
+                cupos_por_fecha_fijados.clear()
+                cupos_por_fecha_fijados.update(selected)
+                cupos_personalizados_por_fecha.clear()
+                cupos_personalizados_por_fecha.update(selected)
+                selector.destroy()
+                update_availability()
+
+            buttons = ttk.Frame(outer, style="App.TFrame")
+            buttons.pack(fill="x", pady=(14, 0))
+            ttk.Button(
+                buttons,
+                text="Aplicar selección",
+                style="Primary.TButton",
+                command=apply_selection,
+            ).pack(side="right")
+            ttk.Button(
+                buttons,
+                text="Cancelar",
+                style="Secondary.TButton",
+                command=selector.destroy,
+            ).pack(side="right", padx=(0, 8))
+
+        def edit_passenger_info() -> None:
+            nonlocal pasajeros_por_cupo
+            try:
+                cupos = min(cupos_reservados_por_fecha.values())
+            except ValueError:
+                try:
+                    cupos = int(variables["cantidad_cupos"].get() or 0)
+                except ValueError:
+                    cupos = 0
+            if cupos < 1:
+                messagebox.showinfo(
+                    "Primero indica los cupos",
+                    "Selecciona al menos un cupo antes de editar su información.",
+                    parent=dialog,
+                )
+                return
+
+            editor = tk.Toplevel(dialog)
+            editor.title("Información de cupos")
+            editor.geometry("760x560")
+            editor.transient(dialog)
+            editor.grab_set()
+            outer = ttk.Frame(editor, padding=(20, 16))
+            outer.pack(fill="both", expand=True)
+            ttk.Label(
+                outer,
+                text=f"Información opcional para {cupos} cupos",
+                font=("Segoe UI", 15, "bold"),
+            ).pack(anchor="w")
+            ttk.Label(
+                outer,
+                text="Puedes dejar cualquier campo en blanco.",
+            ).pack(anchor="w", pady=(4, 12))
+            canvas = tk.Canvas(outer, highlightthickness=0)
+            scroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+            rows = ttk.Frame(canvas)
+            window_id = canvas.create_window(0, 0, window=rows, anchor="nw")
+            rows.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+            canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
+            canvas.configure(yscrollcommand=scroll.set)
+            canvas.pack(side="left", fill="both", expand=True)
+            scroll.pack(side="right", fill="y")
+            entries: list[tuple[tk.StringVar, tk.StringVar, tk.StringVar]] = []
+            for index in range(cupos):
+                previous = pasajeros_por_cupo[index] if index < len(pasajeros_por_cupo) else {}
+                name_var = tk.StringVar(value=previous.get("nombre", ""))
+                surname_var = tk.StringVar(value=previous.get("apellido", ""))
+                document_var = tk.StringVar(value=previous.get("documento", ""))
+                entries.append((name_var, surname_var, document_var))
+                row_number = index + 1
+                ttk.Label(rows, text=f"Cupo {index + 1}").grid(row=row_number, column=0, sticky="w", padx=(4, 10), pady=5)
+                ttk.Entry(rows, textvariable=name_var, width=22).grid(row=row_number, column=1, padx=4, pady=5)
+                ttk.Entry(rows, textvariable=surname_var, width=22).grid(row=row_number, column=2, padx=4, pady=5)
+                ttk.Entry(rows, textvariable=document_var, width=18).grid(row=row_number, column=3, padx=4, pady=5)
+            ttk.Label(rows, text="Nombre").grid(row=0, column=1, sticky="s")
+            ttk.Label(rows, text="Apellido").grid(row=0, column=2, sticky="s")
+            ttk.Label(rows, text="RUT").grid(row=0, column=3, sticky="s")
+
+            def save_passengers() -> None:
+                nonlocal pasajeros_por_cupo
+                pasajeros_por_cupo = [
+                    {
+                        "nombre": name.get(),
+                        "apellido": surname.get(),
+                        "documento": document.get(),
+                    }
+                    for name, surname, document in entries
+                ]
+                if "detalles_pasajeros" in variables:
+                    variables["detalles_pasajeros"].set(
+                        f"{len(pasajeros_por_cupo)} cupos con información opcional"
+                    )
+                editor.destroy()
+
+            ttk.Button(
+                outer,
+                text="Guardar información",
+                style="Primary.TButton",
+                command=save_passengers,
+            ).pack(anchor="e", pady=(14, 0))
 
         row_index = 1
         for field in spec.fields:
@@ -1476,6 +1865,11 @@ class TurismoApp:
                 font=("Segoe UI", 10, "bold"),
             ).grid(row=row_index, column=0, sticky="w", padx=(0, 18), pady=8)
             existing_value = record.get(field.key) if record is not None else field.default
+            if self.role == "CLIENTE" and self.current_module == "reservas":
+                if field.key == "id_cliente":
+                    existing_value = int(self.employee["id_cliente"])
+                elif field.key == "estado" and record is None:
+                    existing_value = "POR CONFIRMAR"
             if field.kind == "role":
                 initial = (
                     role_names_by_id.get(int(existing_value), "")
@@ -1499,6 +1893,8 @@ class TurismoApp:
                 choices = field.choices
                 if self.current_module == "reservas" and field.key == "estado" and record is None:
                     choices = tuple(choice for choice in field.choices if choice != "FINALIZADA")
+                if self.role == "CLIENTE" and self.current_module == "reservas" and field.key == "estado":
+                    choices = ("POR CONFIRMAR",)
                 widget = ttk.Combobox(
                     form,
                     textvariable=variable,
@@ -1518,6 +1914,7 @@ class TurismoApp:
                 widget = ttk.Entry(
                     form,
                     textvariable=variable,
+                    state="readonly" if self.role == "CLIENTE" else "normal",
                     width=42,
                     font=("Segoe UI", 10),
                 )
@@ -1551,6 +1948,13 @@ class TurismoApp:
                     textvariable=variable,
                     show="*",
                     font=("Segoe UI", 10),
+                )
+            elif self.current_module == "reservas" and field.key == "detalles_pasajeros":
+                widget = ttk.Button(
+                    form,
+                    text="Editar info de cupos",
+                    style="Secondary.TButton",
+                    command=edit_passenger_info,
                 )
             elif field.key in {"tarifa_congelada", "total_calculado"}:
                 widget = ttk.Entry(
@@ -1642,6 +2046,88 @@ class TurismoApp:
             variables["id_tarifa"].trace_add("write", update_package_total)
             variables["descuento_porcentaje"].trace_add("write", update_package_total)
             update_package_total()
+
+        paquete_total_var: tk.StringVar | None = None
+        if self.current_module == "paquetes":
+            ttk.Label(
+                form,
+                text="Total del paquete (CLP/día)",
+                background=BACKGROUND,
+                foreground=TEXT,
+                font=("Segoe UI", 10, "bold"),
+            ).grid(row=row_index, column=0, sticky="w", padx=(0, 18), pady=(10, 8))
+            paquete_total_var = tk.StringVar(
+                value="Configura los servicios del paquete"
+            )
+            ttk.Label(
+                form,
+                textvariable=paquete_total_var,
+                background=BACKGROUND,
+                foreground=SEA_DARK,
+                font=("Segoe UI", 10, "bold"),
+            ).grid(row=row_index, column=1, sticky="w", pady=(10, 8))
+            row_index += 1
+
+            def calcular_total_paquete() -> None:
+                if not servicios_en_paquete:
+                    paquete_total_var.set(
+                        "Configura los servicios del paquete"
+                    )
+                    return
+                try:
+                    tariffs = crud_tarifas.listar_tarifas(self.connection)
+                    tariff_rows_by_id_local = {
+                        int(row["id_tarifa"]): row for row in tariffs
+                    }
+                    descuento_paquete = Decimal(
+                        variables["descuento_porcentaje"].get().strip() or "0"
+                    )
+                    subtotal = Decimal("0")
+                    for service_id, descuento_servicio in (
+                        servicios_en_paquete.items()
+                    ):
+                        service = next(
+                            (
+                                s
+                                for s in servicios_disponibles
+                                if int(s["id_servicio"]) == int(service_id)
+                            ),
+                            None,
+                        )
+                        if service is None:
+                            continue
+                        tariff_id = int(service["id_tarifa"])
+                        price = Decimal(
+                            str(
+                                tariff_rows_by_id_local[tariff_id][
+                                    "precio_por_dia"
+                                ]
+                            )
+                        )
+                        subtotal += crud_reservas.aplicar_descuento_paquete(
+                            price,
+                            Decimal(str(descuento_servicio or 0)),
+                            2,
+                        )
+                    total_con_descuento = crud_reservas.aplicar_descuento_paquete(
+                        subtotal, descuento_paquete, 2
+                    )
+                    formatted_total = (
+                        f"{total_con_descuento:,.2f}"
+                        .replace(",", "_")
+                        .replace(".", ",")
+                        .replace("_", ".")
+                    )
+                    paquete_total_var.set(
+                        f"$ {formatted_total} CLP/día"
+                    )
+                except (InvalidOperation, ValueError, KeyError):
+                    paquete_total_var.set("Revisa los datos ingresados")
+
+            variables["descuento_porcentaje"].trace_add(
+                "write", lambda *_args: calcular_total_paquete()
+            )
+            calcular_total_paquete()
 
         def open_capacity_editor() -> None:
             try:
@@ -1998,7 +2484,7 @@ class TurismoApp:
                         (int(item["id_servicio"]), item)
                         for item in servicios_disponibles
                     )
-                    if bool(row["activo"])
+                    if _servicio_utilizable(row)
                 ),
                 state="readonly",
                 width=54,
@@ -2076,42 +2562,54 @@ class TurismoApp:
                 actions, text="Quitar del paquete", style="Secondary.TButton",
                 command=remove_package_service,
             ).pack(side="left", padx=8)
+            def done_package_services() -> None:
+                editor.destroy()
+                if self.current_module == "paquetes":
+                    calcular_total_paquete()
+
             ttk.Button(
-                actions, text="Listo", style="Secondary.TButton", command=editor.destroy
+                actions,
+                text="Listo",
+                style="Secondary.TButton",
+                command=done_package_services,
             ).pack(side="right")
             refresh_package_services()
 
         form.columnconfigure(1, weight=1)
         form.columnconfigure(2, weight=0)
-        footer = ttk.Frame(form, style="App.TFrame")
-        footer.grid(
-            row=row_index + (1 if self.current_module == "servicios" else 0),
-            column=0,
-            columnspan=3,
-            sticky="e",
-            pady=(20, 0),
-        )
-        ttk.Button(footer, text="Cancelar", style="Secondary.TButton", command=dialog.destroy).pack(side="right")
+        left_actions = ttk.Frame(footer, style="App.TFrame")
+        left_actions.pack(side="left", fill="x")
+
         if self.current_module == "servicios":
             ttk.Button(
-                footer,
+                left_actions,
                 text="Editar cupos por fecha",
                 style="Secondary.TButton",
                 command=open_capacity_editor,
-            ).pack(side="left")
+            ).pack(side="left", padx=(0, 8))
             ttk.Button(
-                footer,
-                text="Configurar destinos del paquete",
+                left_actions,
+                text="Configurar destinos",
                 style="Secondary.TButton",
                 command=open_destinations_editor,
-            ).pack(side="left", padx=8)
+            ).pack(side="left")
         if self.current_module == "paquetes":
             ttk.Button(
-                footer,
+                left_actions,
                 text="Configurar servicios del paquete",
                 style="Secondary.TButton",
                 command=open_package_services_editor,
             ).pack(side="left")
+
+        right_actions = ttk.Frame(footer, style="App.TFrame")
+        right_actions.pack(side="right")
+
+        ttk.Button(
+            right_actions,
+            text="Cancelar",
+            style="Secondary.TButton",
+            command=dialog.destroy,
+        ).pack(side="right", padx=(8, 0))
 
         if self.current_module == "reservas":
             tariff_values_by_label = option_ids_by_kind["tariff"]
@@ -2148,6 +2646,14 @@ class TurismoApp:
                     len(destinos),
                 )
 
+            def _format_clp(value: Decimal) -> str:
+                """Formatea un monto como moneda chilena: $ 1.234.567,89"""
+                try:
+                    formatted = f"{value:,.2f}"
+                    return formatted.replace(",", "_").replace(".", ",").replace("_", ".")
+                except (InvalidOperation, ValueError):
+                    return str(value)
+
             def update_tariff_details() -> None:
                 package_id = selected_option_id("package")
                 tariff_id = selected_option_id("tariff")
@@ -2155,15 +2661,25 @@ class TurismoApp:
                     variables["total_calculado"].set("")
                     return
                 try:
-                    cupos_base = int(variables["cantidad_cupos"].get())
+                    cupos_raw = variables["cantidad_cupos"].get().strip()
+                    cupos_base = int(cupos_raw) if cupos_raw else 1
                     if cupos_base <= 0:
-                        raise ValueError
-                    start = parse_date(variables["fecha_inicio"].get())
+                        cupos_base = 1
+                    fecha_inicio_raw = variables["fecha_inicio"].get().strip()
+                    start = parse_date(fecha_inicio_raw) if fecha_inicio_raw else date.today()
                     end_raw = variables["fecha_fin"].get().strip()
                     end = parse_date(end_raw) if end_raw else start
                     if end < start:
                         raise ValueError
-                    fechas = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+                    range_dates = [
+                        start + timedelta(days=offset)
+                        for offset in range((end - start).days + 1)
+                    ]
+                    fechas = [
+                        fecha
+                        for fecha in sorted(cupos_reservados_por_fecha)
+                        if start <= fecha <= end
+                    ] or range_dates
                     service_id = selected_option_id("service")
                     if package_id is not None:
                         package = package_rows_by_id[package_id]
@@ -2173,11 +2689,7 @@ class TurismoApp:
                             subtotal = Decimal("0")
                             for item in package_services:
                                 item_service_id = int(item["id_servicio"])
-                                service = service_rows_by_id[item_service_id]
-                                service_tariff_id = int(service["id_tarifa"])
-                                service_price = Decimal(
-                                    str(tariff_rows_by_id[service_tariff_id]["precio_por_dia"])
-                                )
+                                service_price = Decimal(str(item["tarifa_diaria"]))
                                 subtotal += crud_reservas.aplicar_descuento_paquete(
                                     tarifa_paquete_fecha(item_service_id, fecha, service_price),
                                     Decimal(str(item["descuento_porcentaje"] or 0)),
@@ -2194,71 +2706,136 @@ class TurismoApp:
                             fecha: tarifa_paquete_fecha(service_id, fecha, price)
                             for fecha in fechas
                         }
+                    if package_id is not None:
+                        package_tariff = (
+                            f"$ {daily_prices[fechas[0]]:,.0f} CLP/día"
+                            .replace(",", ".")
+                        )
+                        if variables["id_tarifa"].get() != package_tariff:
+                            variables["id_tarifa"].set(package_tariff)
                     cupos_totales = sum(
                         daily_prices[fecha]
                         * cupos_reservados_por_fecha.get(fecha, cupos_base)
                         for fecha in fechas
                     )
-                    variables["total_calculado"].set(str(cupos_totales))
+                    variables["total_calculado"].set(
+                        f"$ {_format_clp(cupos_totales)} CLP"
+                    )
                 except (ValueError, InvalidOperation):
                     variables["total_calculado"].set("")
 
-            def update_availability() -> None:
-                nonlocal available_cupos
-                service_id = selected_option_id("service")
+            def selected_reservation_services() -> list[int]:
                 package_id = selected_option_id("package")
                 if package_id is not None:
-                    selected_service_ids = [
-                        int(item["id_servicio"])
-                        for item in package_services_by_id.get(package_id, [])
-                    ]
-                else:
-                    selected_service_ids = [service_id] if service_id is not None else []
-                if not selected_service_ids:
-                    available_cupos = None
-                    availability_var.set("Cupos disponibles: selecciona un servicio o paquete")
-                    return
-                try:
-                    start = parse_date(variables["fecha_inicio"].get())
-                    end_raw = variables["fecha_fin"].get().strip()
-                    end = parse_date(end_raw) if end_raw else start
-                    disponibilidades = [
-                        crud_reservas.obtener_disponibilidad_por_fecha(
-                            self.connection,
-                            item_service_id,
-                            start,
-                            end,
-                            int(record["id_reserva"]) if record is not None else None,
+                    services = package_services_by_id.get(package_id, [])
+                    if not services:
+                        raise ValueError("El paquete no tiene servicios configurados.")
+                    service_ids = [int(service["id_servicio"]) for service in services]
+                    for service_id in service_ids:
+                        service = service_rows_by_id[service_id]
+                        if not service["activo"] or service["id_tarifa"] not in tariff_rows_by_id:
+                            raise ValueError(f"{service['nombre']} está inactivo o no tiene una tarifa activa.")
+                    return service_ids
+                service_id = selected_option_id("service")
+                if service_id is None:
+                    raise ValueError("Selecciona un servicio o paquete para ver sus cupos.")
+                return [service_id]
+
+            def reservation_availability(
+                service_ids: list[int], start: date, end: date
+            ) -> dict[int, dict[date, int]]:
+                reservation_id = int(record["id_reserva"]) if record is not None else None
+                result: dict[int, dict[date, int]] = {}
+                for service_id in service_ids:
+                    name = service_rows_by_id[service_id]["nombre"]
+                    try:
+                        days = crud_reservas.obtener_disponibilidad_por_fecha(
+                            self.connection, service_id, start, end, reservation_id
                         )
-                        for item_service_id in selected_service_ids
-                    ]
-                    disponibilidad = [
-                        {
-                            "fecha": first["fecha"],
-                            "cupos_disponibles": min(
-                                int(entries[index][day]["cupos_disponibles"])
-                                for index, entries in enumerate(disponibilidades)
-                            ),
-                        }
-                        for day, first in enumerate(disponibilidades[0])
-                    ]
-                    available_cupos = min(int(item["cupos_disponibles"]) for item in disponibilidad)
+                    except (LookupError, ValueError) as exc:
+                        raise ValueError(f"{name}: {exc}") from exc
+                    result[service_id] = {
+                        day["fecha"]: int(day["cupos_disponibles"]) for day in days
+                    }
+                return result
+
+            def update_availability() -> None:
+                nonlocal available_cupos
+                available_cupos = None
+                try:
+                    selected_service_ids = selected_reservation_services()
+                    start_raw = variables["fecha_inicio"].get().strip()
+                    end_raw = variables["fecha_fin"].get().strip()
+                    try:
+                        start = parse_date(start_raw)
+                        end = parse_date(end_raw) if end_raw else start
+                    except ValueError:
+                        available_starts = [
+                            service_rows_by_id[service_id]["fecha_inicio_disponibilidad"]
+                            for service_id in selected_service_ids
+                        ]
+                        available_ends = [
+                            service_rows_by_id[service_id]["fecha_fin_disponibilidad"]
+                            for service_id in selected_service_ids
+                        ]
+                        availability_var.set(
+                            "Disponibilidad del servicio/paquete: "
+                            f"{max(available_starts):%d-%m-%Y} a "
+                            f"{min(available_ends):%d-%m-%Y}\n"
+                            "Ingresa las fechas con formato DD-MM-AAAA para ver los cupos."
+                        )
+                        return
+
+                    by_service = reservation_availability(selected_service_ids, start, end)
+                    common_dates = set.intersection(
+                        *(set(days) for days in by_service.values())
+                    )
+                    by_date = {
+                        day: min(days[day] for days in by_service.values())
+                        for day in sorted(common_dates)
+                    }
+                    if not by_date:
+                        raise ValueError(
+                            "Los servicios del paquete no tienen fechas disponibles en común."
+                        )
+                    available_cupos = min(by_date.values())
                     cantidad_base = max(1, int(variables["cantidad_cupos"].get() or 1))
-                    fechas_seleccionadas = {item["fecha"] for item in disponibilidad}
-                    for fecha in fechas_seleccionadas:
-                        if fecha in cupos_por_fecha_fijados:
-                            cupos_reservados_por_fecha.setdefault(fecha, cantidad_base)
-                        else:
+
+                    if not cupos_reservados_por_fecha:
+                        for fecha in by_date:
                             cupos_reservados_por_fecha[fecha] = cantidad_base
+                            cupos_por_fecha_fijados.add(fecha)
+                    else:
+                        for fecha in by_date:
+                            if fecha in cupos_personalizados_por_fecha:
+                                continue
+                            if fecha in cupos_por_fecha_fijados:
+                                cupos_reservados_por_fecha[fecha] = cantidad_base
                     for fecha in tuple(cupos_reservados_por_fecha):
-                        if fecha not in fechas_seleccionadas:
+                        if fecha not in by_date:
                             cupos_reservados_por_fecha.pop(fecha)
                             cupos_por_fecha_fijados.discard(fecha)
-                    detalle = "\n".join(
-                        f"{item['fecha']:%d-%m-%Y}: {item['cupos_disponibles']} disponibles; "
-                        f"reservar {cupos_reservados_por_fecha[item['fecha']]}"
-                        for item in disponibilidad
-                    )
+                            cupos_personalizados_por_fecha.discard(fecha)
+
+                    detalle_lineas = []
+                    is_package = selected_option_id("package") is not None
+                    for day, available in by_date.items():
+                        requested = cupos_reservados_por_fecha.get(day)
+                        requested_text = (
+                            f"{requested} solicitados"
+                            if requested is not None
+                            else "no seleccionado"
+                        )
+                        line = f"{day:%d-%m-%Y}: {available} disponibles · {requested_text}"
+                        if is_package:
+                            service_counts = ", ".join(
+                                f"{service_rows_by_id[service_id]['nombre']}: {days[day]}"
+                                for service_id, days in by_service.items()
+                            )
+                            line += f" ({service_counts})"
+                        detalle_lineas.append(line)
+
+                    detalle = "\n".join(detalle_lineas)
                     destinos_del_servicio = [
                         destino
                         for item_service_id in selected_service_ids
@@ -2271,11 +2848,15 @@ class TurismoApp:
                             for destino in destinos_del_servicio
                         )
                         detalle += f"\nDestinos y costos: {costos_destinos}"
-                    availability_var.set(f"Cupos por fecha:\n{detalle}")
+                    availability_var.set(
+                        f"Disponibilidad del servicio/paquete: "
+                        f"{start:%d-%m-%Y} a {end:%d-%m-%Y}\n"
+                        f"Cupos disponibles por fecha\n{detalle}"
+                    )
                     update_tariff_details()
-                except (Error, LookupError):
+                except (Error, LookupError) as e:
                     available_cupos = None
-                    availability_var.set("Cupos disponibles: no se pudo consultar")
+                    availability_var.set(f"Cupos disponibles: no se pudo consultar ({e})")
                 except ValueError as exc:
                     available_cupos = None
                     availability_var.set(str(exc))
@@ -2289,8 +2870,6 @@ class TurismoApp:
                     return False
                 if cupos < 1:
                     return False
-                if variables["estado"].get() != "CONFIRMADA":
-                    return True
                 return available_cupos is None or cupos <= available_cupos
 
             cupos_widget = widgets["cantidad_cupos"]
@@ -2332,7 +2911,6 @@ class TurismoApp:
                     if variables["id_servicio"].get():
                         variables["id_servicio"].set("")
                     variables["id_tarifa"].set("")
-                update_tariff_details()
                 update_availability()
 
             variables["id_servicio"].trace_add(
@@ -2351,11 +2929,11 @@ class TurismoApp:
             )
             variables["fecha_inicio"].trace_add(
                 "write",
-                lambda *_args: refresh_tariff(),
+                lambda *_args: update_availability(),
             )
             variables["fecha_fin"].trace_add(
                 "write",
-                lambda *_args: refresh_tariff(),
+                lambda *_args: update_availability(),
             )
             variables["cantidad_cupos"].trace_add(
                 "write",
@@ -2372,16 +2950,28 @@ class TurismoApp:
 
         def save() -> None:
             try:
-                values = {
-                    field.key: _parse_field(
+                values = {}
+                for field in spec.fields:
+                    if field.kind == "password":
+                        continue
+                    if field.key == "total_calculado":
+                        continue
+                    if field.key == "cantidad_cupos" and cupos_reservados_por_fecha:
+                        values[field.key] = max(cupos_reservados_por_fecha.values())
+                        continue
+                    if (
+                        self.current_module == "reservas"
+                        and field.key == "id_tarifa"
+                        and variables["id_paquete"].get().strip()
+                    ):
+                        values[field.key] = None
+                        continue
+                    values[field.key] = _parse_field(
                         field,
                         variables[field.key].get(),
                         role_ids_by_name,
                         option_ids_by_kind.get(field.kind),
                     )
-                    for field in spec.fields
-                    if field.kind != "password"
-                }
                 if self.current_module == "reservas":
                     if values["fecha_fin"] is None:
                         values["fecha_fin"] = values["fecha_inicio"]
@@ -2391,18 +2981,21 @@ class TurismoApp:
                         )
                     service_id = values["id_servicio"]
                     package_id = values["id_paquete"]
+                    if self.role == "CLIENTE":
+                        if values["id_cliente"] != int(self.employee["id_cliente"]):
+                            raise ValueError("Solo puedes crear reservas para tu propio RUT.")
+                        values["estado"] = "POR CONFIRMAR"
                     if (service_id is None) == (package_id is None):
                         raise ValueError("Selecciona un servicio individual o un paquete turístico.")
-                    fechas = [
-                        values["fecha_inicio"] + timedelta(days=offset)
-                        for offset in range(
-                            (values["fecha_fin"] - values["fecha_inicio"]).days + 1
-                        )
-                    ]
+                    fechas = sorted(cupos_reservados_por_fecha)
+                    if not fechas:
+                        raise ValueError("Selecciona al menos un día para la reserva.")
                     valores_diarios = {
                         fecha: cupos_reservados_por_fecha.get(
                             fecha, int(values["cantidad_cupos"])
                         )
+                        if fecha in cupos_por_fecha_fijados
+                        else int(values["cantidad_cupos"])
                         for fecha in fechas
                     }
                     if package_id is None:
@@ -2424,11 +3017,7 @@ class TurismoApp:
                             subtotal = Decimal("0")
                             for item in package_services:
                                 item_service_id = int(item["id_servicio"])
-                                item_service = service_rows_by_id[item_service_id]
-                                item_tariff_id = int(item_service["id_tarifa"])
-                                item_price = Decimal(
-                                    str(tariff_rows_by_id[item_tariff_id]["precio_por_dia"])
-                                )
+                                item_price = Decimal(str(item["tarifa_diaria"]))
                                 subtotal += crud_reservas.aplicar_descuento_paquete(
                                     tarifa_paquete_fecha(item_service_id, fecha, item_price),
                                     Decimal(str(item["descuento_porcentaje"] or 0)),
@@ -2447,6 +3036,7 @@ class TurismoApp:
                         for fecha in fechas
                     )
                     values["cupos_por_fecha"] = valores_diarios
+                    values["pasajeros"] = pasajeros_por_cupo
                     values["id_empleado"] = (
                         int(record["id_empleado"])
                         if record is not None
@@ -2469,6 +3059,14 @@ class TurismoApp:
                     if password != confirmation and (password or confirmation):
                         raise ValueError("Las contraseñas no coinciden.")
                     values["password"] = password or None
+                if self.current_module == "clientes":
+                    password = variables["password"].get()
+                    confirmation = variables["confirm_password"].get()
+                    if values.get("usuario") and record is None and not password:
+                        raise ValueError("Ingresa una contraseña para el cliente.")
+                    if password != confirmation and (password or confirmation):
+                        raise ValueError("Las contraseñas no coinciden.")
+                    values["password"] = password or None
 
                 if record is None:
                     new_id = spec.create_row(self.connection, **values)
@@ -2484,11 +3082,19 @@ class TurismoApp:
             if self.current_module == "usuarios":
                 variables["password"].set("")
                 variables["confirm_password"].set("")
+            if self.current_module == "clientes":
+                variables["password"].set("")
+                variables["confirm_password"].set("")
             dialog.destroy()
             self._refresh()
             self.status.set(result_message)
 
-        ttk.Button(footer, text="Guardar", style="Primary.TButton", command=save).pack(side="right", padx=(0, 8))
+        ttk.Button(
+            right_actions,
+            text="Guardar",
+            style="Primary.TButton",
+            command=save,
+        ).pack(side="right", padx=(0, 8))
 
     def _logout(self) -> None:
         if messagebox.askyesno(

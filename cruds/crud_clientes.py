@@ -1,6 +1,6 @@
 from uuid import uuid4
 
-from mysql.connector import MySQLConnection
+from mysql.connector import Error, MySQLConnection
 
 from cruds._db import (
     Row,
@@ -11,6 +11,49 @@ from cruds._db import (
     require_updated_row,
     required_insert_id,
 )
+from cruds._passwords import hash_password
+
+
+def asegurar_esquema_acceso(connection: MySQLConnection) -> None:
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = DATABASE()
+              AND table_name = 'clientes'
+              AND column_name IN ('usuario', 'password_hash')
+            """
+        )
+        columns = {str(row[0]) for row in cursor.fetchall()}
+        if "usuario" not in columns:
+            cursor.execute(
+                "ALTER TABLE clientes ADD COLUMN usuario VARCHAR(80) NULL AFTER documento"
+            )
+        if "password_hash" not in columns:
+            cursor.execute(
+                "ALTER TABLE clientes ADD COLUMN password_hash VARCHAR(255) NULL AFTER usuario"
+            )
+        cursor.execute(
+            """
+            SELECT COUNT(*)
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE()
+              AND table_name = 'clientes'
+              AND index_name = 'uq_clientes_usuario'
+            """
+        )
+        if int(cursor.fetchone()[0]) == 0:
+            cursor.execute(
+                "ALTER TABLE clientes ADD CONSTRAINT uq_clientes_usuario UNIQUE (usuario)"
+            )
+        connection.commit()
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 def crear_cliente(
@@ -21,15 +64,32 @@ def crear_cliente(
     correo: str,
     telefono: str | None = None,
     activo: bool = True,
+    usuario: str | None = None,
+    password: str | None = None,
 ) -> int:
-    _, lastrowid = execute_write(
-        connection,
-        """
-        INSERT INTO clientes (codigo, documento, nombre, apellido, correo, telefono, activo)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        (str(uuid4()), documento, nombre, apellido, correo, telefono, activo),
-    )
+    try:
+        _, lastrowid = execute_write(
+            connection,
+            """
+            INSERT INTO clientes (
+                codigo, documento, nombre, apellido, correo, telefono, activo,
+                usuario, password_hash
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                str(uuid4()), documento, nombre, apellido, correo, telefono, activo,
+                usuario.strip() if usuario else None,
+                hash_password(password) if password else None,
+            ),
+        )
+    except Error as exc:
+        if getattr(exc, "errno", None) == 1054:
+            raise ValueError(
+                "La tabla clientes aún no tiene usuario y password_hash. "
+                "Ejecuta schemasa/migracion_clientes_login.sql."
+            ) from exc
+        raise
     return required_insert_id(lastrowid, "clientes")
 
 
@@ -54,20 +114,34 @@ def actualizar_cliente(
     correo: str,
     telefono: str | None,
     activo: bool = True,
+    usuario: str | None = None,
+    password: str | None = None,
 ) -> Row:
     execute_write(
         connection,
         """
         UPDATE clientes
         SET documento = %s, nombre = %s, apellido = %s, correo = %s, telefono = %s,
-            activo = %s,
+            activo = %s, usuario = COALESCE(%s, usuario),
+            password_hash = COALESCE(%s, password_hash),
             fecha_baja = CASE
                 WHEN %s = FALSE THEN COALESCE(fecha_baja, CURRENT_TIMESTAMP)
                 ELSE NULL
             END
         WHERE id_cliente = %s
         """,
-        (documento, nombre, apellido, correo, telefono, activo, activo, id_cliente),
+        (
+            documento,
+            nombre,
+            apellido,
+            correo,
+            telefono,
+            activo,
+            usuario.strip() if usuario else None,
+            hash_password(password) if password else None,
+            activo,
+            id_cliente,
+        ),
     )
     return require_updated_row(
         obtener_cliente(connection, id_cliente), "clientes", id_cliente

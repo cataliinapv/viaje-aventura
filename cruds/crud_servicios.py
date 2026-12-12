@@ -289,6 +289,7 @@ def obtener_servicio(connection: MySQLConnection, id_servicio: int) -> Row | Non
         """
         SELECT s.*,
                CONCAT(t.temporada, ' - ', t.precio_por_dia, '/dia') AS tarifa,
+               t.activa AS tarifa_activa,
                (SELECT GROUP_CONCAT(
                            CONCAT(
                                d.nombre, ' (',
@@ -315,6 +316,7 @@ def listar_servicios(connection: MySQLConnection) -> list[Row]:
         """
         SELECT s.*,
                CONCAT(t.temporada, ' - ', t.precio_por_dia, '/dia') AS tarifa,
+               t.activa AS tarifa_activa,
                (SELECT GROUP_CONCAT(
                            CONCAT(
                                d.nombre, ' (',
@@ -332,6 +334,42 @@ def listar_servicios(connection: MySQLConnection) -> list[Row]:
         ORDER BY s.id_servicio
         """,
     )
+
+
+def desactivar_servicios_incompletos(connection: MySQLConnection) -> None:
+    """Desactiva servicios que no pueden ofrecerse en una reserva."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE servicios_turisticos AS s
+            LEFT JOIN tarifas AS t ON t.id_tarifa = s.id_tarifa
+            SET s.activo = FALSE
+            WHERE s.activo = TRUE
+              AND (
+                  s.id_tarifa IS NULL
+                  OR t.id_tarifa IS NULL
+                  OR t.activa = FALSE
+                  OR s.fecha_inicio_disponibilidad IS NULL
+                  OR s.fecha_fin_disponibilidad IS NULL
+                  OR s.fecha_fin_disponibilidad < s.fecha_inicio_disponibilidad
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM servicios_destinos AS sd
+                      JOIN destinos AS d ON d.id_destino = sd.id_destino
+                      WHERE sd.id_servicio = s.id_servicio
+                        AND sd.activo = TRUE
+                        AND d.activo = TRUE
+                  )
+              )
+            """
+        )
+        connection.commit()
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 def actualizar_servicio(
