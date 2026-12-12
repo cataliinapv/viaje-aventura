@@ -1,16 +1,14 @@
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from mysql.connector import Error, MySQLConnection
 
 from cruds._db import (
     Row,
-    execute_write,
     fetch_all,
     fetch_one,
-    require_deleted_row,
     require_updated_row,
     required_insert_id,
 )
@@ -19,10 +17,294 @@ from cruds._db import (
 EstadoReserva = Literal[
     "CONFIRMADA",
     "POR CONFIRMAR",
-    "MODIFICADA",
     "CANCELADA",
     "FINALIZADA",
 ]
+
+
+def _fechas_incluidas(fecha_inicio: date, fecha_fin: date) -> list[date]:
+    if fecha_fin < fecha_inicio:
+        raise ValueError("La fecha final no puede ser anterior a la fecha inicial.")
+    dias = (fecha_fin - fecha_inicio).days
+    return [
+        fecha_inicio.fromordinal(fecha_inicio.toordinal() + offset)
+        for offset in range(dias + 1)
+    ]
+
+
+def _cupos_disponibles_dia(
+    cursor: Any,
+    id_servicio: int,
+    fecha: date,
+    id_reserva_excluida: int | None = None,
+) -> int:
+    exclusion = "AND r.id_reserva <> %s" if id_reserva_excluida is not None else ""
+    params: tuple[object, ...] = (fecha, fecha, fecha)
+    if id_reserva_excluida is not None:
+        params += (id_reserva_excluida,)
+    params += (fecha, id_servicio)
+    cursor.execute(
+        f"""
+        SELECT GREATEST(
+                   COALESCE(c.cupos_maximos, s.capacidad_maxima)
+                   - COALESCE(SUM(COALESCE(rc.cantidad_cupos, r.cantidad_cupos)), 0),
+                   0
+               ) AS cupos_disponibles,
+               s.fecha_inicio_disponibilidad,
+               s.fecha_fin_disponibilidad
+        FROM servicios_turisticos AS s
+        LEFT JOIN servicios_turisticos_cupos_fecha AS c
+          ON c.id_servicio = s.id_servicio
+         AND c.fecha = %s
+        LEFT JOIN reservas AS r
+          ON (r.id_servicio = s.id_servicio OR EXISTS (
+              SELECT 1 FROM reservas_paquetes_servicios AS rps
+              WHERE rps.id_reserva = r.id_reserva
+                AND rps.id_servicio = s.id_servicio AND rps.activo = TRUE
+          ))
+         AND r.estado = 'CONFIRMADA'
+         AND r.fecha_inicio <= %s
+         AND r.fecha_fin >= %s
+         {exclusion}
+        LEFT JOIN reservas_cupos_fecha AS rc
+          ON rc.id_reserva = r.id_reserva
+         AND rc.fecha = %s
+         AND rc.activo = TRUE
+        WHERE s.id_servicio = %s
+        GROUP BY s.capacidad_maxima, c.cupos_maximos,
+                 s.fecha_inicio_disponibilidad, s.fecha_fin_disponibilidad
+        """,
+        params,
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise LookupError(f"No existe el servicio {id_servicio}.")
+    if (
+        fecha < row["fecha_inicio_disponibilidad"]
+        or fecha > row["fecha_fin_disponibilidad"]
+    ):
+        raise ValueError(
+            "El servicio está disponible entre "
+            f"{row['fecha_inicio_disponibilidad']:%d-%m-%Y} y "
+            f"{row['fecha_fin_disponibilidad']:%d-%m-%Y}."
+        )
+    # Read the per-date capacity independently of the reservation aggregate.
+    # This keeps an explicitly configured daily limit authoritative even when
+    # the service has no reservations yet (or the legacy aggregate has no row).
+    cursor.execute(
+        """
+        SELECT cupos_maximos
+        FROM servicios_turisticos_cupos_fecha
+        WHERE id_servicio = %s AND fecha = %s
+        """,
+        (id_servicio, fecha),
+    )
+    daily_capacity = cursor.fetchone()
+    if daily_capacity is not None:
+        daily_capacity_value = int(daily_capacity["cupos_maximos"])
+        row["cupos_disponibles"] = min(
+            int(row["cupos_disponibles"]), daily_capacity_value
+        )
+    exclusion_destino = "AND r.id_reserva <> %s" if id_reserva_excluida is not None else ""
+    params_destino: tuple[object, ...] = (fecha, fecha, fecha)
+    if id_reserva_excluida is not None:
+        params_destino += (id_reserva_excluida,)
+    params_destino += (id_servicio, fecha, fecha)
+    cursor.execute(
+        f"""
+        SELECT MIN(
+                   GREATEST(
+                       sd.cupos_maximos - COALESCE((
+                           SELECT SUM(COALESCE(rc.cantidad_cupos, r.cantidad_cupos))
+                           FROM reservas AS r
+                           LEFT JOIN reservas_cupos_fecha AS rc
+                             ON rc.id_reserva = r.id_reserva
+                            AND rc.fecha = %s
+                            AND rc.activo = TRUE
+                           WHERE (r.id_servicio = sd.id_servicio
+                             OR EXISTS (
+                                SELECT 1 FROM reservas_paquetes_servicios AS rps
+                                WHERE rps.id_reserva = r.id_reserva
+                                  AND rps.id_servicio = sd.id_servicio
+                                  AND rps.activo = TRUE
+                             ))
+                             AND r.estado = 'CONFIRMADA'
+                             AND r.fecha_inicio <= %s
+                             AND r.fecha_fin >= %s
+                             {exclusion_destino}
+                       ), 0),
+                       0
+                   )
+               ) AS cupos_destino
+        FROM servicios_destinos AS sd
+        WHERE sd.id_servicio = %s
+          AND sd.activo = TRUE
+          AND sd.fecha_inicio <= %s
+          AND sd.fecha_fin >= %s
+        """,
+        params_destino,
+    )
+    destino_row = cursor.fetchone()
+    cupos_destino = destino_row["cupos_destino"] if destino_row else None
+    if cupos_destino is None:
+        return int(row["cupos_disponibles"])
+    return min(int(row["cupos_disponibles"]), int(cupos_destino))
+
+
+def _validar_paquete_en_rango(
+    cursor: Any, id_servicio: int, fecha_inicio: date, fecha_fin: date
+) -> None:
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS destinos_fuera_fecha
+        FROM servicios_destinos
+        WHERE id_servicio = %s AND activo = TRUE
+          AND (fecha_fin < %s OR fecha_inicio > %s)
+        """,
+        (id_servicio, fecha_inicio, fecha_fin),
+    )
+    if int(cursor.fetchone()["destinos_fuera_fecha"]) > 0:
+        raise ValueError(
+            "El paquete no esta disponible en las fechas elegidas; "
+            "uno o mas destinos no coinciden con el rango de la reserva."
+        )
+
+
+def _costo_destinos_dia(
+    cursor: Any, id_servicio: int, fecha: date, tarifa_base: Decimal
+) -> Decimal:
+    cursor.execute(
+        """
+        SELECT COALESCE(SUM(sd.costo_diario_por_persona), 0) AS costo_destinos,
+               s.descuento_porcentaje,
+               (SELECT COUNT(*)
+                FROM servicios_destinos AS todos
+                WHERE todos.id_servicio = s.id_servicio AND todos.activo = TRUE)
+                   AS cantidad_destinos
+        FROM servicios_turisticos AS s
+        LEFT JOIN servicios_destinos AS sd
+          ON sd.id_servicio = s.id_servicio AND sd.activo = TRUE
+         AND sd.fecha_inicio <= %s AND sd.fecha_fin >= %s
+        WHERE s.id_servicio = %s
+        GROUP BY s.id_servicio, s.descuento_porcentaje
+        """,
+        (fecha, fecha, id_servicio),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return Decimal("0")
+    cost = Decimal(str(row["costo_destinos"]))
+    if cost <= 0:
+        cost = tarifa_base
+    if int(row["cantidad_destinos"] or 0) > 1:
+        cost = aplicar_descuento_paquete(
+            cost, Decimal(str(row["descuento_porcentaje"] or 0)),
+            int(row["cantidad_destinos"]),
+        )
+    return cost
+
+
+def aplicar_descuento_paquete(
+    costo: Decimal, descuento_porcentaje: Decimal, cantidad_destinos: int
+) -> Decimal:
+    if cantidad_destinos < 2 or descuento_porcentaje <= 0:
+        return costo
+    return (costo * (Decimal("100") - descuento_porcentaje) / Decimal("100")).quantize(
+        Decimal("0.01")
+    )
+
+
+def _tarifa_paquete_dia(
+    cursor: Any, id_servicio: int, fecha: date, tarifa_base: Decimal
+) -> Decimal:
+    return _costo_destinos_dia(cursor, id_servicio, fecha, tarifa_base)
+
+
+def _servicios_de_paquete(cursor: Any, id_paquete: int) -> tuple[Decimal, list[Row]]:
+    cursor.execute(
+        """SELECT p.descuento_porcentaje AS descuento_paquete,
+                  p.activo AS paquete_activo,
+                  ps.id_servicio, ps.descuento_porcentaje,
+                  t.precio_por_dia AS tarifa_diaria
+           FROM paquetes_turisticos AS p
+           JOIN paquetes_turisticos_servicios AS ps
+             ON ps.id_paquete = p.id_paquete AND ps.activo = TRUE
+           JOIN servicios_turisticos AS s
+             ON s.id_servicio = ps.id_servicio AND s.activo = TRUE
+           JOIN tarifas AS t ON t.id_tarifa = s.id_tarifa AND t.activa = TRUE
+           WHERE p.id_paquete = %s AND p.activo = TRUE
+           ORDER BY ps.id_servicio""",
+        (id_paquete,),
+    )
+    rows = cursor.fetchall()
+    if not rows:
+        raise ValueError("El paquete no existe, está inactivo o no tiene servicios activos.")
+    return Decimal(str(rows[0]["descuento_paquete"] or 0)), rows
+
+
+def _precio_paquete_dia(
+    cursor: Any, servicios: list[Row], fecha: date, descuento_paquete: Decimal
+) -> Decimal:
+    subtotal = sum(
+        (
+            aplicar_descuento_paquete(
+                _tarifa_paquete_dia(
+                    cursor,
+                    int(servicio["id_servicio"]),
+                    fecha,
+                    Decimal(str(servicio["tarifa_diaria"])),
+                ),
+                Decimal(str(servicio["descuento_porcentaje"] or 0)),
+                2,
+            )
+            for servicio in servicios
+        ),
+        Decimal("0"),
+    )
+    return aplicar_descuento_paquete(subtotal, descuento_paquete, 2)
+
+
+def _validar_cupos_servicios(
+    cursor: Any,
+    service_ids: list[int],
+    fechas: list[date],
+    cantidades: dict[date, int],
+    estado: EstadoReserva,
+    id_reserva: int | None = None,
+) -> None:
+    for service_id in service_ids:
+        _validar_paquete_en_rango(cursor, service_id, fechas[0], fechas[-1])
+        for fecha in fechas:
+            disponibles = _cupos_disponibles_dia(
+                cursor, service_id, fecha, id_reserva
+            )
+            cantidad = cantidades[fecha]
+            if estado == "CONFIRMADA" and cantidad > disponibles:
+                raise ValueError(
+                    f"Solo quedan {disponibles} cupos para {fecha:%d-%m-%Y} "
+                    f"en el servicio {service_id}; solicitaste {cantidad}."
+                )
+
+
+def _guardar_lineas_paquete(
+    cursor: Any, id_reserva: int, servicios: list[Row]
+) -> None:
+    for servicio in servicios:
+        cursor.execute(
+            """INSERT INTO reservas_paquetes_servicios
+               (id_reserva, id_servicio, tarifa_diaria_congelada,
+                descuento_porcentaje, activo)
+               VALUES (%s, %s, %s, %s, TRUE)
+               ON DUPLICATE KEY UPDATE
+                   tarifa_diaria_congelada = VALUES(tarifa_diaria_congelada),
+                   descuento_porcentaje = VALUES(descuento_porcentaje), activo = TRUE""",
+            (
+                id_reserva,
+                int(servicio["id_servicio"]),
+                Decimal(str(servicio["tarifa_diaria"])),
+                Decimal(str(servicio["descuento_porcentaje"] or 0)),
+            ),
+        )
 
 
 def crear_reserva(
@@ -32,69 +314,111 @@ def crear_reserva(
     id_tarifa: int,
     id_empleado: int,
     fecha_inicio: date,
-    fecha_fin: date,
+    fecha_fin: date | None,
     cantidad_cupos: int,
     tarifa_congelada: Decimal,
     total_calculado: Decimal,
     estado: EstadoReserva = "CONFIRMADA",
     codigo_trazabilidad: str | None = None,
+    cupos_por_fecha: dict[date, int] | None = None,
+    id_paquete: int | None = None,
 ) -> int:
+    fecha_fin = fecha_fin or fecha_inicio
+    fechas_reservadas = _fechas_incluidas(fecha_inicio, fecha_fin)
+    cantidades_por_fecha = {
+        fecha: int((cupos_por_fecha or {}).get(fecha, cantidad_cupos))
+        for fecha in fechas_reservadas
+    }
+    if any(cantidad < 1 for cantidad in cantidades_por_fecha.values()):
+        raise ValueError("Cada fecha debe tener al menos un cupo reservado.")
     if codigo_trazabilidad is None:
         codigo_trazabilidad = str(uuid4())
 
     cursor = connection.cursor(dictionary=True)
     try:
-        cursor.execute(
-            """
-            SELECT cupos_disponibles
-            FROM servicios_turisticos
-            WHERE id_servicio = %s
-            FOR UPDATE
-            """,
-            (id_servicio,),
+        if (id_paquete is None) == (id_servicio is None):
+            raise ValueError("Selecciona un servicio individual o un paquete turístico.")
+        package_services: list[Row] = []
+        package_discount = Decimal("0")
+        if id_paquete is not None:
+            if id_tarifa is not None:
+                raise ValueError("La tarifa del paquete se calcula desde sus servicios.")
+            package_discount, package_services = _servicios_de_paquete(cursor, id_paquete)
+            service_ids = [int(row["id_servicio"]) for row in package_services]
+        else:
+            if id_tarifa is None:
+                raise ValueError("Selecciona una tarifa para el servicio.")
+            service_ids = [int(id_servicio)]
+
+        for service_id in service_ids:
+            cursor.execute(
+                "SELECT capacidad_maxima FROM servicios_turisticos WHERE id_servicio = %s FOR UPDATE",
+                (service_id,),
+            )
+            if cursor.fetchone() is None:
+                raise LookupError(f"No existe el servicio {service_id}.")
+        _validar_cupos_servicios(
+            cursor,
+            service_ids,
+            fechas_reservadas,
+            cantidades_por_fecha,
+            estado,
         )
-        service = cursor.fetchone()
-        if service is None:
-            raise LookupError(f"No existe el servicio {id_servicio}.")
-        available = int(service["cupos_disponibles"])
-        if cantidad_cupos > available:
-            raise ValueError(f"Solo quedan {available} cupos disponibles.")
+        if id_paquete is None:
+            precio_por_fecha = {
+                fecha: _tarifa_paquete_dia(
+                    cursor, int(id_servicio), fecha, tarifa_congelada
+                )
+                for fecha in fechas_reservadas
+            }
+        else:
+            precio_por_fecha = {
+                fecha: _precio_paquete_dia(
+                    cursor, package_services, fecha, package_discount
+                )
+                for fecha in fechas_reservadas
+            }
+            tarifa_congelada = precio_por_fecha[fechas_reservadas[0]]
+        total_calculado = sum(
+            precio_por_fecha[fecha] * cantidad
+            for fecha, cantidad in cantidades_por_fecha.items()
+        )
 
         cursor.execute(
             """
             INSERT INTO reservas (
-                codigo_trazabilidad, id_cliente, id_servicio, id_tarifa,
+                codigo_trazabilidad, id_cliente, id_servicio, id_tarifa, id_paquete,
                 id_empleado, fecha_inicio, fecha_fin, cantidad_cupos,
                 tarifa_congelada, total_calculado, estado
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 codigo_trazabilidad,
                 id_cliente,
                 id_servicio,
                 id_tarifa,
+                id_paquete,
                 id_empleado,
                 fecha_inicio,
                 fecha_fin,
-                cantidad_cupos,
+                max(cantidades_por_fecha.values()),
                 tarifa_congelada,
                 total_calculado,
                 estado,
             ),
         )
         lastrowid = required_insert_id(cursor.lastrowid, "reservas")
-        cursor.execute(
-            """
-            UPDATE servicios_turisticos
-            SET cupos_disponibles = cupos_disponibles - %s
-            WHERE id_servicio = %s
-            """,
-            (cantidad_cupos, id_servicio),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError(
-                f"No se pudieron actualizar los cupos del servicio {id_servicio}."
+        if id_paquete is not None:
+            _guardar_lineas_paquete(cursor, lastrowid, package_services)
+        for fecha, cantidad_dia in cantidades_por_fecha.items():
+            cursor.execute(
+                """
+                INSERT INTO reservas_cupos_fecha (
+                    id_reserva, fecha, cantidad_cupos, activo
+                ) VALUES (%s, %s, %s, TRUE)
+                """,
+                (lastrowid, fecha, cantidad_dia),
             )
         connection.commit()
         return lastrowid
@@ -123,20 +447,76 @@ def obtener_reserva_por_codigo(
     )
 
 
+def obtener_cupos_reservados_por_fecha(
+    connection: MySQLConnection, id_reserva: int
+) -> dict[date, int]:
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT fecha, cantidad_cupos
+            FROM reservas_cupos_fecha
+            WHERE id_reserva = %s AND activo = TRUE
+            """,
+            (id_reserva,),
+        )
+        return {row["fecha"]: int(row["cantidad_cupos"]) for row in cursor.fetchall()}
+    finally:
+        cursor.close()
+
+
 def listar_reservas(connection: MySQLConnection) -> list[Row]:
     return fetch_all(
         connection,
         """
         SELECT r.*,
                CONCAT(c.nombre, ' ', c.apellido) AS cliente_nombre,
-               s.nombre AS servicio_nombre,
-               CONCAT(t.temporada, ' - ', t.precio_por_dia, '/día') AS tarifa_nombre,
-               CONCAT(e.nombre, ' ', e.apellido) AS empleado_nombre
+               COALESCE(
+                   CONCAT(p.nombre, CASE WHEN rp.servicios IS NULL THEN ''
+                       ELSE CONCAT(' - ', rp.servicios) END),
+                   CONCAT(s.nombre, CASE WHEN sd.destinos IS NULL THEN ''
+                       ELSE CONCAT(' - ', sd.destinos) END)
+               ) AS servicio_nombre,
+               COALESCE(CONCAT(t.temporada, ' - ', t.precio_por_dia, '/dia'),
+                        CASE WHEN p.id_paquete IS NOT NULL
+                             THEN 'Tarifas incluidas en el paquete' END) AS tarifa_nombre,
+               CONCAT(e.nombre, ' ', e.apellido) AS empleado_nombre,
+               COALESCE(
+                   rc.cupos_por_fecha,
+                   CONCAT(r.cantidad_cupos, ' cupos/día')
+               ) AS cupos_por_fecha
         FROM reservas AS r
         JOIN clientes AS c ON c.id_cliente = r.id_cliente
-        JOIN servicios_turisticos AS s ON s.id_servicio = r.id_servicio
-        JOIN tarifas AS t ON t.id_tarifa = r.id_tarifa
+        LEFT JOIN servicios_turisticos AS s ON s.id_servicio = r.id_servicio
+        LEFT JOIN paquetes_turisticos AS p ON p.id_paquete = r.id_paquete
+        LEFT JOIN (
+            SELECT sd.id_servicio,
+                   GROUP_CONCAT(d.nombre ORDER BY d.nombre SEPARATOR ', ') AS destinos
+            FROM servicios_destinos AS sd
+            JOIN destinos AS d ON d.id_destino = sd.id_destino AND d.activo = TRUE
+            WHERE sd.activo = TRUE
+            GROUP BY sd.id_servicio
+        ) AS sd ON sd.id_servicio = s.id_servicio
+        LEFT JOIN tarifas AS t ON t.id_tarifa = r.id_tarifa
         JOIN empleados AS e ON e.id_empleado = r.id_empleado
+        LEFT JOIN (
+            SELECT rps.id_reserva,
+                   GROUP_CONCAT(s.nombre ORDER BY s.nombre SEPARATOR ', ') AS servicios
+            FROM reservas_paquetes_servicios AS rps
+            JOIN servicios_turisticos AS s ON s.id_servicio = rps.id_servicio
+            WHERE rps.activo = TRUE
+            GROUP BY rps.id_reserva
+        ) AS rp ON rp.id_reserva = r.id_reserva
+        LEFT JOIN (
+            SELECT id_reserva,
+                   GROUP_CONCAT(
+                       CONCAT(DATE_FORMAT(fecha, '%d-%m-%Y'), ': ', cantidad_cupos)
+                       ORDER BY fecha SEPARATOR ', '
+                   ) AS cupos_por_fecha
+            FROM reservas_cupos_fecha
+            WHERE activo = TRUE
+            GROUP BY id_reserva
+        ) AS rc ON rc.id_reserva = r.id_reserva
         ORDER BY r.id_reserva
         """,
     )
@@ -198,42 +578,71 @@ def obtener_cupos_disponibles(
     fecha_fin: date,
     id_reserva: int | None = None,
 ) -> int:
-    if fecha_fin < fecha_inicio:
-        raise ValueError("La fecha final no puede ser anterior a la fecha inicial.")
-
-    row = fetch_one(
+    disponibilidad = obtener_disponibilidad_por_fecha(
         connection,
-        """
-        SELECT cupos_disponibles
-        FROM servicios_turisticos
-        WHERE id_servicio = %s
-        """,
-        (id_servicio,),
+        id_servicio,
+        fecha_inicio,
+        fecha_fin,
+        id_reserva,
     )
-    if row is None:
-        raise LookupError(f"No existe el servicio {id_servicio}.")
-    return max(0, int(row["cupos_disponibles"]))
+    return min(item["cupos_disponibles"] for item in disponibilidad)
+
+
+def obtener_disponibilidad_por_fecha(
+    connection: MySQLConnection,
+    id_servicio: int,
+    fecha_inicio: date,
+    fecha_fin: date,
+    id_reserva: int | None = None,
+    validar_paquete: bool = True,
+) -> list[dict[str, object]]:
+    fechas = _fechas_incluidas(fecha_inicio, fecha_fin)
+    cursor = connection.cursor(dictionary=True)
+    try:
+        if validar_paquete:
+            _validar_paquete_en_rango(cursor, id_servicio, fecha_inicio, fecha_fin)
+        return [
+            {
+                "fecha": fecha,
+                "cupos_disponibles": _cupos_disponibles_dia(
+                    cursor, id_servicio, fecha, id_reserva
+                ),
+            }
+            for fecha in fechas
+        ]
+    finally:
+        cursor.close()
 
 
 def actualizar_reserva(
     connection: MySQLConnection,
     id_reserva: int,
     id_cliente: int,
-    id_servicio: int,
-    id_tarifa: int,
+    id_servicio: int | None,
+    id_tarifa: int | None,
     id_empleado: int,
     fecha_inicio: date,
-    fecha_fin: date,
+    fecha_fin: date | None,
     cantidad_cupos: int,
     tarifa_congelada: Decimal,
     total_calculado: Decimal,
     estado: EstadoReserva,
+    cupos_por_fecha: dict[date, int] | None = None,
+    id_paquete: int | None = None,
 ) -> Row:
+    fecha_fin = fecha_fin or fecha_inicio
+    fechas_reservadas = _fechas_incluidas(fecha_inicio, fecha_fin)
+    cantidades_por_fecha = {
+        fecha: int((cupos_por_fecha or {}).get(fecha, cantidad_cupos))
+        for fecha in fechas_reservadas
+    }
+    if any(cantidad < 1 for cantidad in cantidades_por_fecha.values()):
+        raise ValueError("Cada fecha debe tener al menos un cupo reservado.")
     cursor = connection.cursor(dictionary=True)
     try:
         cursor.execute(
             """
-            SELECT id_servicio, cantidad_cupos, estado
+            SELECT id_servicio, id_paquete, estado
             FROM reservas
             WHERE id_reserva = %s
             FOR UPDATE
@@ -243,11 +652,76 @@ def actualizar_reserva(
         current = cursor.fetchone()
         if current is None:
             raise LookupError(f"No existe el registro {id_reserva} en reservas.")
+        if str(current["estado"]) == "FINALIZADA":
+            raise ValueError("Una reserva finalizada no se puede modificar.")
+
+        if (id_paquete is None) == (id_servicio is None):
+            raise ValueError("Selecciona un servicio individual o un paquete turístico.")
+        old_service_ids = {int(current["id_servicio"])} if current["id_servicio"] else set()
+        if current.get("id_paquete") is not None:
+            cursor.execute(
+                """SELECT id_servicio FROM reservas_paquetes_servicios
+                   WHERE id_reserva = %s AND activo = TRUE""",
+                (id_reserva,),
+            )
+            old_service_ids.update(int(row["id_servicio"]) for row in cursor.fetchall())
+        package_services: list[Row] = []
+        package_discount = Decimal("0")
+        if id_paquete is not None:
+            if id_tarifa is not None:
+                raise ValueError("La tarifa del paquete se calcula desde sus servicios.")
+            package_discount, package_services = _servicios_de_paquete(cursor, id_paquete)
+            service_ids = [int(row["id_servicio"]) for row in package_services]
+        else:
+            if id_tarifa is None:
+                raise ValueError("Selecciona una tarifa para el servicio.")
+            service_ids = [int(id_servicio)]
+
+        for service_id in sorted(old_service_ids | set(service_ids)):
+            cursor.execute(
+                """
+                SELECT capacidad_maxima
+                FROM servicios_turisticos
+                WHERE id_servicio = %s
+                FOR UPDATE
+                """,
+                (service_id,),
+            )
+            if cursor.fetchone() is None:
+                raise LookupError(f"No existe el servicio {service_id}.")
+
+        _validar_cupos_servicios(
+            cursor,
+            service_ids,
+            fechas_reservadas,
+            cantidades_por_fecha,
+            estado,
+            id_reserva,
+        )
+        if id_paquete is None:
+            precio_por_fecha = {
+                fecha: _tarifa_paquete_dia(
+                    cursor, int(id_servicio), fecha, tarifa_congelada
+                )
+                for fecha in fechas_reservadas
+            }
+        else:
+            precio_por_fecha = {
+                fecha: _precio_paquete_dia(
+                    cursor, package_services, fecha, package_discount
+                )
+                for fecha in fechas_reservadas
+            }
+            tarifa_congelada = precio_por_fecha[fechas_reservadas[0]]
+        total_calculado = sum(
+            precio_por_fecha[fecha] * cantidad
+            for fecha, cantidad in cantidades_por_fecha.items()
+        )
 
         cursor.execute(
             """
             UPDATE reservas
-            SET id_cliente = %s, id_servicio = %s, id_tarifa = %s,
+            SET id_cliente = %s, id_servicio = %s, id_tarifa = %s, id_paquete = %s,
                 id_empleado = %s, fecha_inicio = %s, fecha_fin = %s,
                 cantidad_cupos = %s, tarifa_congelada = %s,
                 total_calculado = %s, estado = %s
@@ -257,10 +731,11 @@ def actualizar_reserva(
                 id_cliente,
                 id_servicio,
                 id_tarifa,
+                id_paquete,
                 id_empleado,
                 fecha_inicio,
                 fecha_fin,
-                cantidad_cupos,
+                max(cantidades_por_fecha.values()),
                 tarifa_congelada,
                 total_calculado,
                 estado,
@@ -269,77 +744,27 @@ def actualizar_reserva(
         )
         if cursor.rowcount != 1:
             raise LookupError(f"No existe el registro {id_reserva} en reservas.")
-
-        old_service = int(current["id_servicio"])
-        old_cupos = int(current["cantidad_cupos"])
-        old_active = str(current["estado"]) in {"CONFIRMADA", "MODIFICADA"}
-        new_active = estado in {"CONFIRMADA", "MODIFICADA"}
-
-        if old_active and new_active and old_service == id_servicio:
-            delta = cantidad_cupos - old_cupos
-            if delta > 0:
-                cursor.execute(
-                    """
-                    UPDATE servicios_turisticos
-                    SET cupos_disponibles = cupos_disponibles - %s
-                    WHERE id_servicio = %s
-                      AND cupos_disponibles >= %s
-                    """,
-                    (delta, id_servicio, delta),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError("No hay cupos suficientes para el cambio.")
-            elif delta < 0:
-                cursor.execute(
-                    """
-                    UPDATE servicios_turisticos
-                    SET cupos_disponibles = cupos_disponibles + %s
-                    WHERE id_servicio = %s
-                    """,
-                    (-delta, id_servicio),
-                )
-        elif old_active and new_active:
+        cursor.execute(
+            "UPDATE reservas_cupos_fecha SET activo = FALSE WHERE id_reserva = %s",
+            (id_reserva,),
+        )
+        cursor.execute(
+            "UPDATE reservas_paquetes_servicios SET activo = FALSE WHERE id_reserva = %s",
+            (id_reserva,),
+        )
+        if id_paquete is not None:
+            _guardar_lineas_paquete(cursor, id_reserva, package_services)
+        for fecha, cantidad_dia in cantidades_por_fecha.items():
             cursor.execute(
                 """
-                UPDATE servicios_turisticos
-                SET cupos_disponibles = cupos_disponibles + %s
-                WHERE id_servicio = %s
+                INSERT INTO reservas_cupos_fecha (
+                    id_reserva, fecha, cantidad_cupos, activo
+                ) VALUES (%s, %s, %s, TRUE)
+                ON DUPLICATE KEY UPDATE
+                    cantidad_cupos = VALUES(cantidad_cupos), activo = TRUE
                 """,
-                (old_cupos, old_service),
+                (id_reserva, fecha, cantidad_dia),
             )
-            cursor.execute(
-                """
-                UPDATE servicios_turisticos
-                SET cupos_disponibles = cupos_disponibles - %s
-                WHERE id_servicio = %s
-                  AND cupos_disponibles >= %s
-                """,
-                (cantidad_cupos, id_servicio, cantidad_cupos),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("No hay cupos suficientes para el cambio.")
-        elif old_active:
-            cursor.execute(
-                """
-                UPDATE servicios_turisticos
-                SET cupos_disponibles = cupos_disponibles + %s
-                WHERE id_servicio = %s
-                """,
-                (old_cupos, old_service),
-            )
-        elif new_active:
-            cursor.execute(
-                """
-                UPDATE servicios_turisticos
-                SET cupos_disponibles = cupos_disponibles - %s
-                WHERE id_servicio = %s
-                  AND cupos_disponibles >= %s
-                """,
-                (cantidad_cupos, id_servicio, cantidad_cupos),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("No hay cupos suficientes para el cambio.")
-
         connection.commit()
         return require_updated_row(
             obtener_reserva(connection, id_reserva), "reservas", id_reserva
@@ -352,24 +777,31 @@ def actualizar_reserva(
 
 
 def anular_reserva(connection: MySQLConnection, id_reserva: int) -> Row:
-    execute_write(
-        connection,
-        """
-        UPDATE reservas
-        SET estado = 'CANCELADA'
-        WHERE id_reserva = %s
-        """,
-        (id_reserva,),
-    )
+    eliminar_reserva(connection, id_reserva)
     return require_updated_row(
         obtener_reserva(connection, id_reserva), "reservas", id_reserva
     )
 
 
 def eliminar_reserva(connection: MySQLConnection, id_reserva: int) -> None:
-    rowcount, _ = execute_write(
-        connection,
-        "DELETE FROM reservas WHERE id_reserva = %s",
-        (id_reserva,),
-    )
-    require_deleted_row(rowcount, "reservas", id_reserva)
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT estado FROM reservas WHERE id_reserva = %s FOR UPDATE",
+            (id_reserva,),
+        )
+        reserva = cursor.fetchone()
+        if reserva is None:
+            raise LookupError(f"No existe el registro {id_reserva} en reservas.")
+        if str(reserva["estado"]) == "FINALIZADA":
+            raise ValueError("Una reserva finalizada no se puede anular.")
+        cursor.execute(
+            "UPDATE reservas SET estado = 'CANCELADA' WHERE id_reserva = %s",
+            (id_reserva,),
+        )
+        connection.commit()
+    except (Error, LookupError, ValueError):
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()

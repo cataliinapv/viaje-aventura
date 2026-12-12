@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from mysql.connector import MySQLConnection
 
 from cruds._db import (
@@ -26,11 +28,12 @@ def crear_usuario(
         connection,
         """
         INSERT INTO empleados (
-            documento, nombre, apellido, usuario, password_hash, id_rol, activo
+            codigo, documento, nombre, apellido, usuario, password_hash, id_rol, activo
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
+            str(uuid4()),
             documento,
             nombre,
             apellido,
@@ -47,7 +50,7 @@ def obtener_usuario(connection: MySQLConnection, id_empleado: int) -> Row | None
     return fetch_one(
         connection,
         """
-        SELECT e.id_empleado, e.documento, e.nombre, e.apellido, e.usuario,
+        SELECT e.id_empleado, e.codigo, e.documento, e.nombre, e.apellido, e.usuario,
                e.id_rol, e.activo, r.nombre_rol
         FROM empleados AS e
         JOIN roles AS r ON r.id_rol = e.id_rol
@@ -61,7 +64,7 @@ def listar_usuarios(connection: MySQLConnection) -> list[Row]:
     return fetch_all(
         connection,
         """
-        SELECT e.id_empleado, e.documento, e.nombre, e.apellido, e.usuario,
+        SELECT e.id_empleado, e.codigo, e.documento, e.nombre, e.apellido, e.usuario,
                e.id_rol, e.activo, r.nombre_rol
         FROM empleados AS e
         JOIN roles AS r ON r.id_rol = e.id_rol
@@ -120,7 +123,8 @@ def actualizar_usuario(
 def eliminar_usuario(connection: MySQLConnection, id_empleado: int) -> None:
     rowcount, _ = execute_write(
         connection,
-        "DELETE FROM empleados WHERE id_empleado = %s",
+        "UPDATE empleados SET activo = FALSE WHERE id_empleado = %s",
         (id_empleado,),
     )
-    require_deleted_row(rowcount, "empleados", id_empleado)
+    if rowcount == 0 and obtener_usuario(connection, id_empleado) is None:
+        raise LookupError(f"No existe el registro {id_empleado} en empleados.")

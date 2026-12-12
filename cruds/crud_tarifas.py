@@ -1,5 +1,5 @@
-from datetime import date
 from decimal import Decimal
+from uuid import uuid4
 
 from mysql.connector import MySQLConnection
 
@@ -18,24 +18,20 @@ def crear_tarifa(
     connection: MySQLConnection,
     temporada: str,
     precio_por_dia: Decimal,
-    fecha_inicio_vigencia: date,
-    fecha_fin_vigencia: date,
     activa: bool = True,
 ) -> int:
     _, lastrowid = execute_write(
         connection,
         """
         INSERT INTO tarifas (
-            temporada, precio_por_dia,
-            fecha_inicio_vigencia, fecha_fin_vigencia, activa
+            codigo, temporada, precio_por_dia, activa
         )
-        VALUES (%s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s)
         """,
         (
+            str(uuid4()),
             temporada,
             precio_por_dia,
-            fecha_inicio_vigencia,
-            fecha_fin_vigencia,
             activa,
         ),
     )
@@ -59,23 +55,18 @@ def actualizar_tarifa(
     id_tarifa: int,
     temporada: str,
     precio_por_dia: Decimal,
-    fecha_inicio_vigencia: date,
-    fecha_fin_vigencia: date,
     activa: bool,
 ) -> Row:
     execute_write(
         connection,
         """
         UPDATE tarifas
-        SET temporada = %s, precio_por_dia = %s,
-            fecha_inicio_vigencia = %s, fecha_fin_vigencia = %s, activa = %s
+        SET temporada = %s, precio_por_dia = %s, activa = %s
         WHERE id_tarifa = %s
         """,
         (
             temporada,
             precio_por_dia,
-            fecha_inicio_vigencia,
-            fecha_fin_vigencia,
             activa,
             id_tarifa,
         ),
@@ -88,7 +79,8 @@ def actualizar_tarifa(
 def eliminar_tarifa(connection: MySQLConnection, id_tarifa: int) -> None:
     rowcount, _ = execute_write(
         connection,
-        "DELETE FROM tarifas WHERE id_tarifa = %s",
+        "UPDATE tarifas SET activa = FALSE WHERE id_tarifa = %s",
         (id_tarifa,),
     )
-    require_deleted_row(rowcount, "tarifas", id_tarifa)
+    if rowcount == 0 and obtener_tarifa(connection, id_tarifa) is None:
+        raise LookupError(f"No existe el registro {id_tarifa} en tarifas.")
