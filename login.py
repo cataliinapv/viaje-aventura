@@ -9,6 +9,7 @@ from mysql.connector import Error, MySQLConnection
 from conexion import ReservaRepositorio
 from cruds import crud_clientes
 from cruds import crud_reservas
+from cruds import crud_pagos
 from cruds._db import Row, fetch_one
 from cruds._passwords import hash_password, verify_password
 _auth = import_module("archivos de seguridad.auth_bash")
@@ -1198,6 +1199,18 @@ def main() -> None:
             "No se pudo preparar los datos de pasajeros",
             f"No se pudieron crear las columnas de menores y pasajeros. {exc}",
             parent=root,
+        )
+        repository.cerrar()
+        root.destroy()
+        return
+
+    try:
+        crud_pagos.asegurar_esquema_pagos(repository.conexion)
+    except Error as exc:
+        messagebox.showerror(
+            "No se pudo preparar el pago simulado",
+            "Ejecuta schemasa/migracion_pagos_simulados.sql con un usuario autorizado. "
+            f"{exc}", parent=root,
         )
         repository.cerrar()
         root.destroy()

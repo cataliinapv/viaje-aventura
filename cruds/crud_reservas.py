@@ -6,6 +6,7 @@ from uuid import uuid4
 from mysql.connector import Error, MySQLConnection
 from modelos import ReservaCupoPersona, ReservaPaqueteServicio, ReservaCupoFecha
 from cruds.descuentos import validar_porcentaje
+from cruds import crud_pagos
 
 from cruds._db import (
     Row,
@@ -427,6 +428,48 @@ def _guardar_lineas_paquete(
         )
 
 
+def obtener_reservas_sin_pagar(connection: MySQLConnection, id_cliente: int) -> list[Row]:
+    """Reservas pendientes cuyo pago registrado no cubre el total."""
+    return fetch_all(
+        connection,
+        """
+        SELECT r.id_reserva, r.codigo_trazabilidad, r.total_calculado,
+               COALESCE(p.monto, 0) AS monto_pagado
+        FROM reservas AS r
+        LEFT JOIN pagos_reserva AS p ON p.id_reserva = r.id_reserva
+        WHERE r.id_cliente = %s AND r.estado = 'POR CONFIRMAR'
+          AND COALESCE(p.monto, 0) < r.total_calculado
+        ORDER BY r.id_reserva
+        """,
+        (id_cliente,),
+    )
+
+
+def _verificar_cliente_sin_deuda(cursor: Any, id_cliente: int) -> None:
+    """Serializa las nuevas reservas del cliente y consulta su deuda actual."""
+    cursor.execute("SELECT id_cliente FROM clientes WHERE id_cliente = %s FOR UPDATE", (id_cliente,))
+    if cursor.fetchone() is None:
+        raise LookupError("No existe el cliente seleccionado.")
+    # Una lectura con bloqueo evita depender de una instantánea anterior de la
+    # interfaz y mantiene la comprobación dentro de la transacción de creación.
+    cursor.execute(
+        """
+        SELECT r.id_reserva
+        FROM reservas AS r
+        LEFT JOIN pagos_reserva AS p ON p.id_reserva = r.id_reserva
+        WHERE r.id_cliente = %s AND r.estado = 'POR CONFIRMAR'
+          AND COALESCE(p.monto, 0) < r.total_calculado
+        LIMIT 1 FOR UPDATE
+        """,
+        (id_cliente,),
+    )
+    if cursor.fetchone() is not None:
+        raise ValueError(
+            "El cliente tiene una reserva POR CONFIRMAR sin pagar. "
+            "Debe pagarla antes de realizar otra reserva."
+        )
+
+
 def crear_reserva(
     connection: MySQLConnection,
     id_cliente: int,
@@ -438,13 +481,17 @@ def crear_reserva(
     cantidad_cupos: int,
     tarifa_congelada: Decimal,
     total_calculado: Decimal,
-    estado: EstadoReserva = "CONFIRMADA",
+    estado: EstadoReserva = "POR CONFIRMAR",
     codigo_trazabilidad: str | None = None,
     cupos_por_fecha: dict[date, int] | None = None,
     id_paquete: int | None = None,
     cantidad_menores: int = 0,
     detalles_pasajeros: str | None = None,
     pasajeros: list[dict[str, str]] | None = None,
+    medio_pago: str | None = None,
+    tipo_pagador: str | None = None,
+    id_empleado_pago: int | None = None,
+    monto_esperado_pago: Decimal | None = None,
 ) -> int:
     fecha_fin = fecha_fin or fecha_inicio
     if cupos_por_fecha:
@@ -468,6 +515,14 @@ def crear_reserva(
 
     cursor = connection.cursor(dictionary=True)
     try:
+        if estado not in {"POR CONFIRMAR", "CONFIRMADA"}:
+            raise ValueError("Una reserva nueva debe estar por confirmar o confirmada.")
+        if estado == "CONFIRMADA" and not medio_pago:
+            raise ValueError("Debes registrar el pago antes de confirmar la reserva.")
+        if medio_pago and estado not in {"POR CONFIRMAR", "CONFIRMADA"}:
+            raise ValueError("Solo se puede registrar un pago para una reserva activa.")
+        _verificar_cliente_sin_deuda(cursor, id_cliente)
+        estado_inicial = "POR CONFIRMAR" if estado == "CONFIRMADA" else estado
         if (id_paquete is None) == (id_servicio is None):
             raise ValueError("Selecciona un servicio individual o un paquete turístico.")
         package_services: list[Row] = []
@@ -517,6 +572,8 @@ def crear_reserva(
         )
         if tarifa_congelada <= 0 or total_calculado <= 0:
             raise ValueError("La reserva debe tener una tarifa y un total mayores que cero. Revisa los descuentos aplicados.")
+        if medio_pago and (monto_esperado_pago is None or Decimal(str(monto_esperado_pago)) != total_calculado):
+            raise ValueError("El total cambió. Revisa nuevamente el monto antes de pagar.")
 
         insert_con_paquete = """
             INSERT INTO reservas (
@@ -551,7 +608,7 @@ def crear_reserva(
                     max(cantidades_por_fecha.values()),
                     tarifa_congelada,
                     total_calculado,
-                    estado,
+                    estado_inicial,
                     cantidad_menores,
                     detalles_pasajeros,
                 ),
@@ -579,7 +636,7 @@ def crear_reserva(
                         max(cantidades_por_fecha.values()),
                         tarifa_congelada,
                         total_calculado,
-                        estado,
+                        estado_inicial,
                         cantidad_menores,
                         detalles_pasajeros,
                     ),
@@ -601,7 +658,7 @@ def crear_reserva(
                         max(cantidades_por_fecha.values()),
                         tarifa_congelada,
                         total_calculado,
-                        estado,
+                        estado_inicial,
                         cantidad_menores,
                         detalles_pasajeros,
                     ),
@@ -620,6 +677,10 @@ def crear_reserva(
                 """,
                 (cupo.getIdReserva(), cupo.getFecha(), cupo.getCantidadCupos()),
             )
+        if medio_pago:
+            crud_pagos.insertar_pago(cursor, lastrowid, medio_pago, tipo_pagador or "", total_calculado, id_empleado_pago)
+        if medio_pago:
+            cursor.execute("UPDATE reservas SET estado = 'CONFIRMADA' WHERE id_reserva = %s", (lastrowid,))
         connection.commit()
         return lastrowid
     except (Error, LookupError, ValueError, RuntimeError):
@@ -669,6 +730,10 @@ def obtener_cupos_reservados_por_fecha(
 def listar_reservas(connection: MySQLConnection) -> list[Row]:
     query_con_paquete = """
         SELECT r.*,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM pagos_reserva AS pago
+                   WHERE pago.id_reserva = r.id_reserva AND pago.monto >= r.total_calculado
+               ) THEN 'PAGADA' ELSE 'SIN PAGAR' END AS estado_pago,
                CONCAT(c.nombre, ' ', c.apellido) AS cliente_nombre,
                COALESCE(
                    CONCAT(p.nombre, CASE WHEN rp.servicios IS NULL THEN ''
@@ -720,6 +785,10 @@ def listar_reservas(connection: MySQLConnection) -> list[Row]:
     """
     query_sin_paquete = """
         SELECT r.*,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM pagos_reserva AS pago
+                   WHERE pago.id_reserva = r.id_reserva AND pago.monto >= r.total_calculado
+               ) THEN 'PAGADA' ELSE 'SIN PAGAR' END AS estado_pago,
                CONCAT(c.nombre, ' ', c.apellido) AS cliente_nombre,
                CONCAT(s.nombre, CASE WHEN sd.destinos IS NULL THEN ''
                    ELSE CONCAT(' - ', sd.destinos) END) AS servicio_nombre,
@@ -892,7 +961,7 @@ def actualizar_reserva(
     try:
         cursor.execute(
             """
-            SELECT id_servicio, id_paquete, estado
+            SELECT id_servicio, id_paquete, id_cliente, estado
             FROM reservas
             WHERE id_reserva = %s
             FOR UPDATE
@@ -969,6 +1038,13 @@ def actualizar_reserva(
         )
         if tarifa_congelada <= 0 or total_calculado <= 0:
             raise ValueError("La reserva debe tener una tarifa y un total mayores que cero. Revisa los descuentos aplicados.")
+
+        cursor.execute("SELECT monto FROM pagos_reserva WHERE id_reserva = %s", (id_reserva,))
+        pago = cursor.fetchone()
+        if pago and (Decimal(str(pago["monto"])) != total_calculado or int(current["id_cliente"]) != id_cliente):
+            raise ValueError("No se puede cambiar el cliente o el monto de una reserva pagada.")
+        if estado in {"CONFIRMADA", "FINALIZADA"} and not pago:
+            raise ValueError("Debes registrar el pago antes de confirmar o finalizar la reserva.")
 
         update_con_paquete = """
             UPDATE reservas

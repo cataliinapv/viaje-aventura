@@ -115,6 +115,18 @@ La aplicación abre primero la selección de tipo de acceso:
 - No se permite solicitar más cupos que los realmente disponibles.
 - La validación de cupos se aplica incluso cuando la reserva está **POR CONFIRMAR**, evitando sobreventa.
 
+### Pago y boleta simulados
+
+Al crear una reserva se puede registrar un pago simulado o elegir pagar después. Los clientes pueden elegir débito o crédito; los empleados también pueden seleccionar efectivo. No se solicita número de tarjeta, CVV ni otros datos bancarios, y no se realiza un cobro real.
+
+Cada pago crea una boleta de demostración con folio, fecha, cliente, medio y monto. Se puede consultar con **Ver boleta** en una reserva confirmada y guardar como archivo de texto. La boleta indica expresamente que no tiene validez tributaria y que no se envía al SII.
+
+Una reserva sin pago queda **POR CONFIRMAR**. Al registrar el pago simulado completo, solamente esa reserva pasa a **CONFIRMADA**. Una reserva no puede confirmarse ni finalizarse sin un pago registrado por el monto correspondiente. Si se paga después de crearla, se utiliza **Pagar**. Las reservas antiguas no reciben pagos retroactivos: se deben revisar individualmente.
+
+Mientras un cliente tenga alguna reserva **POR CONFIRMAR** cuyo pago no cubra el total, no se puede crear otra reserva para ese cliente, ni desde su cuenta ni desde la de un empleado. El cliente aún puede iniciar sesión y usar **Pagar**. Una reserva pendiente ya pagada no bloquea una nueva reserva; se puede seleccionar y confirmar usando el pago existente, sin volver a pagarlo. Las canceladas tampoco se consideran deuda para esta regla.
+
+La tabla `pagos_reserva` se prepara al iniciar la aplicación si el usuario de MySQL tiene permisos de creación. Para una instalación existente también se puede ejecutar una vez `schemasa/migracion_pagos_simulados.sql`. En una base nueva, `schemasa/script_dll.sql` ya incluye la tabla.
+
 ### Selección de fechas y cupos
 
 - Las fechas se registran en formato `DD-MM-AAAA`.

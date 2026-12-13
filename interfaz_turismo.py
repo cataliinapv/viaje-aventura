@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 from typing import Literal
 
@@ -18,6 +18,7 @@ from cruds import (
     crud_clientes,
     crud_destinos,
     crud_paquetes,
+    crud_pagos,
     crud_reservas,
     crud_roles,
     crud_servicios,
@@ -37,6 +38,10 @@ SAND = "#E8D8B8"
 CORAL = "#D97959"
 TEXT = "#203B38"
 MUTED = "#71827D"
+
+
+def _formato_peso_simulado(monto: Decimal) -> str:
+    return f"{monto:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
 
 FieldKind = Literal[
     "text",
@@ -232,6 +237,7 @@ MODULES = {
             ColumnSpec("cupos_por_fecha", "Cupos por fecha", 220),
             ColumnSpec("cantidad_menores", "Menores", 90),
             ColumnSpec("total_calculado", "Total", 110),
+            ColumnSpec("estado_pago", "Pago", 110),
             ColumnSpec("estado", "Estado", 125),
         ),
         fields=(
@@ -669,6 +675,15 @@ class TurismoApp:
                 text="Editar",
                 style="Secondary.TButton",
                 command=self._edit_record,
+            ).pack(side="left", padx=(9, 0))
+        if self.current_module == "reservas":
+            ttk.Button(
+                actions, text="Pagar", style="Secondary.TButton",
+                command=self._pagar_reserva,
+            ).pack(side="left", padx=(9, 0))
+            ttk.Button(
+                actions, text="Ver boleta", style="Secondary.TButton",
+                command=self._ver_boleta,
             ).pack(side="left", padx=(9, 0))
         if self.role == "ADMIN" and self.current_module in {"clientes", "usuarios"}:
             ttk.Button(
@@ -1176,6 +1191,155 @@ class TurismoApp:
             return
         self._open_form(record)
 
+    def _seleccionar_medio_pago(self, parent: tk.Misc, total: Decimal) -> str | None:
+        """Solicita un medio de pago ficticio; no recibe datos bancarios."""
+        dialog = tk.Toplevel(parent)
+        dialog.title("Pago simulado")
+        dialog.geometry("500x380")
+        dialog.transient(parent)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=24)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Pago simulado", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(frame, text=f"Total: $ {_formato_peso_simulado(total)} CLP", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(12, 8))
+        ttk.Label(frame, text="Simulación: no se cobra dinero ni se solicitan datos de tarjeta.", wraplength=420).pack(anchor="w", pady=(0, 10))
+        opciones = {"Tarjeta de débito": "DEBITO", "Tarjeta de crédito": "CREDITO"}
+        if self.role != "CLIENTE":
+            opciones["Efectivo"] = "EFECTIVO"
+        medio = tk.StringVar(value="Tarjeta de débito")
+        ttk.Label(frame, text="Medio de pago").pack(anchor="w")
+        ttk.Combobox(frame, textvariable=medio, values=tuple(opciones), state="readonly").pack(fill="x", pady=(4, 14))
+        resultado: list[str] = []
+
+        def aceptar() -> None:
+            resultado.append(opciones[medio.get()])
+            dialog.destroy()
+
+        ttk.Button(frame, text="Simular pago", style="Primary.TButton", command=aceptar).pack(fill="x")
+        ttk.Button(frame, text="Pagar después", command=dialog.destroy).pack(fill="x", pady=(7, 0))
+        self.root.wait_window(dialog)
+        if isinstance(parent, tk.Toplevel) and parent.winfo_exists():
+            parent.grab_set()
+        return resultado[0] if resultado else None
+
+    def _mostrar_boleta_simulada(self, pago: Row, parent: tk.Misc | None = None) -> None:
+        dialog = tk.Toplevel(parent or self.root)
+        dialog.title("Boleta simulada · Sin validez tributaria")
+        dialog.geometry("560x510")
+        dialog.transient(parent or self.root)
+        frame = ttk.Frame(dialog, padding=24)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="BOLETA SIMULADA", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="SIN VALIDEZ TRIBUTARIA · NO EMITIDA POR EL SII", foreground="#a23e22", wraplength=460).pack(anchor="w", pady=(4, 16))
+        medios = {"DEBITO": "Tarjeta de débito", "CREDITO": "Tarjeta de crédito", "EFECTIVO": "Efectivo"}
+        texto = (
+            f"Folio de simulación: {pago['folio_simulado']}\n"
+            f"Fecha: {pago['fecha_pago']}\n"
+            f"Reserva: {pago['codigo_trazabilidad']}\n"
+            f"Cliente: {pago['nombre']} {pago['apellido']}\n"
+            f"Documento: {pago['documento']}\n"
+            f"Medio: {medios.get(pago['medio_pago'], pago['medio_pago'])}\n"
+            f"Total simulado: $ {_formato_peso_simulado(Decimal(str(pago['monto'])))} CLP\n\n"
+            "No se realizó un cobro real ni se envió información al SII."
+        )
+        caja = tk.Text(frame, height=11, wrap="word", font=("Segoe UI", 10))
+        caja.insert("1.0", texto)
+        caja.configure(state="disabled")
+        caja.pack(fill="both", expand=True)
+        def guardar() -> None:
+            ruta = filedialog.asksaveasfilename(
+                parent=dialog, title="Guardar boleta simulada",
+                initialfile=f"boleta_simulada_{pago['folio_simulado']}.txt",
+                defaultextension=".txt", filetypes=(("Texto", "*.txt"),),
+            )
+            if not ruta:
+                return
+            try:
+                with open(ruta, "w", encoding="utf-8") as archivo:
+                    archivo.write("BOLETA SIMULADA - SIN VALIDEZ TRIBUTARIA\n\n" + texto)
+            except OSError as exc:
+                messagebox.showerror("No se pudo guardar", str(exc), parent=dialog)
+                return
+            messagebox.showinfo("Boleta guardada", "Se guardó la boleta simulada.", parent=dialog)
+
+        ttk.Button(frame, text="Guardar boleta simulada", command=guardar).pack(anchor="w", pady=(8, 0))
+        ttk.Button(frame, text="Cerrar", command=dialog.destroy).pack(anchor="e", pady=(12, 0))
+
+    def _reserva_seleccionada_para_pago(self) -> Row | None:
+        if self.current_module != "reservas" or not self._can("view"):
+            return None
+        record = self._selected_record()
+        if record is None:
+            messagebox.showinfo("Reservas", "Selecciona una reserva.", parent=self.root)
+            return None
+        if self.role == "CLIENTE" and int(record["id_cliente"]) != int(self.employee["id_cliente"]):
+            messagebox.showerror("Acceso denegado", "Solo puedes acceder a tus propias reservas.", parent=self.root)
+            return None
+        return record
+
+    def _recargar_reserva_seleccionada(self, id_reserva: int) -> None:
+        self._refresh()
+        if self.tree is not None and self.tree.exists(str(id_reserva)):
+            self.tree.selection_set(str(id_reserva))
+            self.tree.see(str(id_reserva))
+
+    def _pagar_reserva(self) -> None:
+        record = self._reserva_seleccionada_para_pago()
+        if record is None:
+            return
+        try:
+            if record["estado"] != "POR CONFIRMAR":
+                raise ValueError("Solo se pueden pagar reservas por confirmar.")
+            id_reserva = int(record["id_reserva"])
+            pago = crud_pagos.obtener_pago(self.connection, id_reserva)
+            es_cliente = self.role == "CLIENTE"
+            if pago:
+                if not messagebox.askyesno(
+                    "Pago ya registrado",
+                    "Esta reserva ya tiene un pago simulado. ¿Confirmar esta reserva usando ese pago, sin pagar nuevamente?",
+                    parent=self.root,
+                ):
+                    return
+                crud_pagos.confirmar_reserva_pagada(
+                    self.connection, id_reserva,
+                    id_cliente=int(self.employee["id_cliente"]) if es_cliente else None,
+                )
+                self._recargar_reserva_seleccionada(id_reserva)
+                messagebox.showinfo("Reserva confirmada", "Se confirmó solo la reserva seleccionada, utilizando el pago existente.", parent=self.root)
+                return
+            total = Decimal(str(record["total_calculado"]))
+            medio = self._seleccionar_medio_pago(self.root, total)
+            if medio is None:
+                return
+            crud_pagos.registrar_pago(
+                self.connection, id_reserva, medio,
+                "CLIENTE" if es_cliente else "EMPLEADO",
+                id_cliente=int(self.employee["id_cliente"]) if es_cliente else None,
+                id_empleado=None if es_cliente else int(self.employee["id_empleado"]),
+                monto_esperado=total,
+            )
+            self._recargar_reserva_seleccionada(id_reserva)
+            messagebox.showinfo("Pago simulado registrado", "Se confirmó solo la reserva seleccionada. Usa «Ver boleta» para consultar el comprobante.", parent=self.root)
+        except (Error, ValueError, LookupError, InvalidOperation) as exc:
+            messagebox.showerror("No se pudo procesar el pago", str(exc), parent=self.root)
+
+    def _ver_boleta(self) -> None:
+        record = self._reserva_seleccionada_para_pago()
+        if record is None:
+            return
+        if record["estado"] != "CONFIRMADA":
+            messagebox.showinfo("Ver boleta", "Selecciona una reserva confirmada para ver su boleta.", parent=self.root)
+            return
+        try:
+            pago = crud_pagos.obtener_pago(self.connection, int(record["id_reserva"]))
+        except Error as exc:
+            messagebox.showerror("No se pudo consultar la boleta", str(exc), parent=self.root)
+            return
+        if pago is None:
+            messagebox.showinfo("Sin boleta", "Esta reserva no tiene una boleta simulada registrada.", parent=self.root)
+            return
+        self._mostrar_boleta_simulada(pago)
+
     def _unlock_account(self) -> None:
         if self.role != "ADMIN" or self.current_module not in {"clientes", "usuarios"}:
             return
@@ -1265,6 +1429,14 @@ class TurismoApp:
         if self.current_module == "reservas":
             passenger_details = record.get("detalles_pasajeros") or "Sin datos adicionales"
             try:
+                pago_detalle = crud_pagos.obtener_pago(self.connection, int(record["id_reserva"]))
+                estado_pago = (
+                    f"Pago simulado registrado: {pago_detalle['medio_pago']} · folio {pago_detalle['folio_simulado']}"
+                    if pago_detalle else "Sin pago registrado"
+                )
+            except Error:
+                estado_pago = "No se pudo consultar el pago simulado"
+            try:
                 passenger_rows = crud_reservas.obtener_info_cupos(
                     self.connection, int(record["id_reserva"])
                 )
@@ -1286,6 +1458,7 @@ class TurismoApp:
                         passenger_details,
                     ),
                     "tarifa_congelada": ("Tarifa congelada", record.get("tarifa_congelada")),
+                    "pago_simulado": ("Pago", estado_pago),
                 }
             )
         for key, (label, value) in values_by_key.items():
@@ -3058,6 +3231,8 @@ class TurismoApp:
                 refresh_tariff()
 
         def save() -> None:
+            pago_simulado = False
+            boleta_reserva_id = None
             try:
                 values = {}
                 for field in spec.fields:
@@ -3178,9 +3353,32 @@ class TurismoApp:
                     values["password"] = password or None
 
                 if record is None:
+                    if self.current_module == "reservas" and values["estado"] in {"POR CONFIRMAR", "CONFIRMADA"}:
+                        pendientes = crud_reservas.obtener_reservas_sin_pagar(
+                            self.connection, int(values["id_cliente"])
+                        )
+                        if pendientes:
+                            raise ValueError(
+                                "El cliente tiene una reserva POR CONFIRMAR sin pagar. "
+                                "Debe pagarla antes de realizar otra reserva. "
+                                "Seleccione la reserva pendiente y use «Pagar»."
+                            )
+                        medio = self._seleccionar_medio_pago(dialog, values["total_calculado"])
+                        if medio:
+                            es_cliente = self.role == "CLIENTE"
+                            values["medio_pago"] = medio
+                            values["tipo_pagador"] = "CLIENTE" if es_cliente else "EMPLEADO"
+                            values["id_empleado_pago"] = None if es_cliente else int(self.employee["id_empleado"])
+                            values["monto_esperado_pago"] = values["total_calculado"]
+                            pago_simulado = True
+                        elif values["estado"] == "CONFIRMADA":
+                            values["estado"] = "POR CONFIRMAR"
+                            messagebox.showinfo("Reserva pendiente", "Sin un pago, la reserva quedará POR CONFIRMAR.", parent=dialog)
                     new_id = self.operaciones_modulos[self.current_module].crear(
                         self.connection, **values
                     )
+                    if pago_simulado:
+                        boleta_reserva_id = new_id
                     result_message = f"Registro creado con ID {new_id}."
                 else:
                     record_id = int(record[spec.id_field])
@@ -3201,6 +3399,13 @@ class TurismoApp:
             dialog.destroy()
             self._refresh()
             self.status.set(result_message)
+            if boleta_reserva_id is not None:
+                try:
+                    pago = crud_pagos.obtener_pago(self.connection, boleta_reserva_id)
+                    if pago:
+                        self._mostrar_boleta_simulada(pago)
+                except Error as exc:
+                    messagebox.showwarning("Reserva guardada", f"El pago se registró, pero no se pudo abrir la boleta: {exc}", parent=self.root)
 
         ttk.Button(
             right_actions,

@@ -71,6 +71,7 @@ def test_reserva_gratuita_muestra_error_antes_de_insertar(monkeypatch):
     conn = MagicMock()
     cursor = conn.cursor.return_value
     cursor.fetchone.return_value = {"capacidad_maxima": 10}
+    monkeypatch.setattr(crud_reservas, "_verificar_cliente_sin_deuda", lambda *args: None)
     monkeypatch.setattr(crud_reservas, "_validar_cupos_servicios", lambda *args: None)
     monkeypatch.setattr(crud_reservas, "_tarifa_paquete_dia", lambda *args: Decimal("0"))
     with pytest.raises(ValueError, match="mayores que cero"):

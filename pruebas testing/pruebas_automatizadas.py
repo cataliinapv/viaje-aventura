@@ -511,6 +511,7 @@ def test_mysql_write_error_rolls_back_and_closes_cursor():
 def test_reservas_crear_calcula_total_y_guarda_cupos_por_fecha(monkeypatch):
     conn = FakeConnection({"capacidad_maxima": 10})
     verificar = []
+    monkeypatch.setattr(crud_reservas, "_verificar_cliente_sin_deuda", lambda *args: None)
     monkeypatch.setattr(crud_reservas, "_validar_cupos_servicios", lambda *args: verificar.append(args))
     monkeypatch.setattr(crud_reservas, "_tarifa_paquete_dia", lambda *args: Decimal("12.50"))
     inicio, fin = date(2026, 12, 10), date(2026, 12, 11)
@@ -541,8 +542,19 @@ def test_reservas_disponibilidad_excluye_reserva_actual(monkeypatch):
 
 
 def test_actualizar_reserva_recalcula_y_excluye_su_propio_cupo(monkeypatch):
-    existente = {"id_servicio": 3, "id_paquete": None, "estado": "CONFIRMADA"}
+    existente = {"id_servicio": 3, "id_paquete": None, "id_cliente": 2, "estado": "CONFIRMADA"}
     conn = FakeConnection(existente)
+    class CursorConPago(FakeCursor):
+        def execute(self, query, params=()):
+            self.query_actual = query
+            super().execute(query, params)
+
+        def fetchone(self):
+            if "SELECT monto FROM pagos_reserva" in self.query_actual:
+                return {"monto": Decimal("100.00")}
+            return super().fetchone()
+
+    conn.cursor = lambda dictionary=False: CursorConPago(conn, dictionary)
     verificaciones = []
     monkeypatch.setattr(crud_reservas, "_validar_cupos_servicios", lambda *args: verificaciones.append(args))
     monkeypatch.setattr(crud_reservas, "_tarifa_paquete_dia", lambda *args: Decimal("12.50"))
