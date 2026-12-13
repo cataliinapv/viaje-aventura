@@ -51,7 +51,8 @@ def obtener_usuario(connection: MySQLConnection, id_empleado: int) -> Row | None
         connection,
         """
         SELECT e.id_empleado, e.codigo, e.documento, e.nombre, e.apellido, e.usuario,
-               e.id_rol, e.activo, r.nombre_rol
+               e.id_rol, e.activo, e.intentos_fallidos, e.bloqueado_hasta,
+               r.nombre_rol
         FROM empleados AS e
         JOIN roles AS r ON r.id_rol = e.id_rol
         WHERE e.id_empleado = %s
@@ -65,7 +66,8 @@ def listar_usuarios(connection: MySQLConnection) -> list[Row]:
         connection,
         """
         SELECT e.id_empleado, e.codigo, e.documento, e.nombre, e.apellido, e.usuario,
-               e.id_rol, e.activo, r.nombre_rol
+               e.id_rol, e.activo, e.intentos_fallidos, e.bloqueado_hasta,
+               r.nombre_rol
         FROM empleados AS e
         JOIN roles AS r ON r.id_rol = e.id_rol
         ORDER BY e.id_empleado

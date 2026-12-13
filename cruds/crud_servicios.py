@@ -4,6 +4,8 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from mysql.connector import Error, MySQLConnection
+from modelos import ServicioDestino, ServicioTuristicoCupoFecha
+from cruds.descuentos import validar_porcentaje
 
 from cruds._db import (
     Row,
@@ -29,7 +31,8 @@ def listar_cupos_por_fecha(
             """,
             (id_servicio,),
         )
-        return {row["fecha"]: int(row["cupos_maximos"]) for row in cursor.fetchall()}
+        cupos = [ServicioTuristicoCupoFecha.from_mapping(row) for row in cursor.fetchall()]
+        return {cupo.getFecha(): int(cupo.getCuposMaximos()) for cupo in cupos}
     finally:
         cursor.close()
 
@@ -37,7 +40,7 @@ def listar_cupos_por_fecha(
 def listar_destinos_servicio(
     connection: MySQLConnection, id_servicio: int
 ) -> list[Row]:
-    return fetch_all(
+    filas = fetch_all(
         connection,
         """
         SELECT sd.id_destino, d.nombre, d.descripcion,
@@ -50,6 +53,7 @@ def listar_destinos_servicio(
         """,
         (id_servicio,),
     )
+    return [ServicioDestino.from_mapping(fila) for fila in filas]
 
 
 def _guardar_destinos_servicio(
@@ -111,12 +115,19 @@ def _guardar_destinos_servicio(
                   ON rc.id_reserva = r.id_reserva
                  AND rc.fecha = %s
                  AND rc.activo = TRUE
-                WHERE r.id_servicio = %s
-                  AND r.estado = 'CONFIRMADA'
+                WHERE (r.id_servicio = %s OR EXISTS (
+                    SELECT 1 FROM reservas_paquetes_servicios AS rps
+                    WHERE rps.id_reserva = r.id_reserva
+                      AND rps.id_servicio = %s AND rps.activo = TRUE
+                ))
+                  AND r.estado IN ('CONFIRMADA', 'POR CONFIRMAR')
                   AND r.fecha_inicio <= %s
                   AND r.fecha_fin >= %s
+                  AND (NOT EXISTS (SELECT 1 FROM reservas_cupos_fecha AS rcf
+                                   WHERE rcf.id_reserva = r.id_reserva AND rcf.activo = TRUE)
+                       OR rc.id_reserva IS NOT NULL)
                 """,
-                (fecha, id_servicio, fecha, fecha),
+                (fecha, id_servicio, id_servicio, fecha, fecha),
             )
             ocupados = int(cursor.fetchone()[0])
             if cupos_maximos < ocupados:
@@ -125,6 +136,11 @@ def _guardar_destinos_servicio(
                     f"{fecha:%d-%m-%Y}; hay {ocupados} reservados."
                 )
             fecha += timedelta(days=1)
+        asociacion = ServicioDestino(
+            id_servicio=id_servicio, id_destino=id_destino, fecha_inicio=inicio,
+            fecha_fin=termino, cupos_maximos=cupos_maximos,
+            costo_diario_por_persona=costo,
+        )
         cursor.execute(
             """
             INSERT INTO servicios_destinos (
@@ -138,7 +154,9 @@ def _guardar_destinos_servicio(
                 costo_diario_por_persona = VALUES(costo_diario_por_persona),
                 activo = TRUE
             """,
-            (id_servicio, id_destino, inicio, termino, cupos_maximos, costo),
+            (asociacion.getIdServicio(), asociacion.getIdDestino(),
+             asociacion.getFechaInicio(), asociacion.getFechaFin(),
+             asociacion.getCuposMaximos(), asociacion.getCostoDiarioPorPersona()),
         )
 
 
@@ -180,12 +198,19 @@ def _guardar_cupos_por_fecha(
               ON rc.id_reserva = r.id_reserva
              AND rc.fecha = %s
              AND rc.activo = TRUE
-            WHERE r.id_servicio = %s
-              AND r.estado = 'CONFIRMADA'
+            WHERE (r.id_servicio = %s OR EXISTS (
+                SELECT 1 FROM reservas_paquetes_servicios AS rps
+                WHERE rps.id_reserva = r.id_reserva
+                  AND rps.id_servicio = %s AND rps.activo = TRUE
+            ))
+              AND r.estado IN ('CONFIRMADA', 'POR CONFIRMAR')
               AND r.fecha_inicio <= %s
               AND r.fecha_fin >= %s
+              AND (NOT EXISTS (SELECT 1 FROM reservas_cupos_fecha AS rcf
+                               WHERE rcf.id_reserva = r.id_reserva AND rcf.activo = TRUE)
+                   OR rc.id_reserva IS NOT NULL)
             """,
-            (fecha, id_servicio, fecha, fecha),
+            (fecha, id_servicio, id_servicio, fecha, fecha),
         )
         ocupados = int(cursor.fetchone()[0])
         if cupos < ocupados:
@@ -193,6 +218,9 @@ def _guardar_cupos_por_fecha(
                 f"No puedes asignar {cupos} cupos para {fecha:%d-%m-%Y}; "
                 f"ya hay {ocupados} confirmados."
             )
+        cupo_fecha = ServicioTuristicoCupoFecha(
+            id_servicio=id_servicio, fecha=fecha, cupos_maximos=cupos,
+        )
         cursor.execute(
             """
             INSERT INTO servicios_turisticos_cupos_fecha (
@@ -201,7 +229,7 @@ def _guardar_cupos_por_fecha(
             VALUES (%s, %s, %s)
             ON DUPLICATE KEY UPDATE cupos_maximos = VALUES(cupos_maximos)
             """,
-            (id_servicio, fecha, cupos),
+            (cupo_fecha.getIdServicio(), cupo_fecha.getFecha(), cupo_fecha.getCuposMaximos()),
         )
 
 
@@ -225,9 +253,7 @@ def crear_servicio(
         raise ValueError("Selecciona una tarifa existente.")
     if not destinos:
         raise ValueError("Un servicio debe tener al menos un destino asociado.")
-    descuento_porcentaje = Decimal(str(descuento_porcentaje))
-    if not descuento_porcentaje.is_finite() or not 0 <= descuento_porcentaje <= 100:
-        raise ValueError("El descuento debe estar entre 0 y 100%.")
+    descuento_porcentaje = validar_porcentaje(descuento_porcentaje)
     if descuento_porcentaje > 0 and len(destinos) < 2:
         raise ValueError("El descuento solo se puede usar con dos o más destinos.")
 
@@ -391,9 +417,7 @@ def actualizar_servicio(
         raise ValueError("La fecha final del servicio no puede ser anterior a la inicial.")
     if id_tarifa is None:
         raise ValueError("Selecciona una tarifa existente.")
-    descuento_porcentaje = Decimal(str(descuento_porcentaje))
-    if not descuento_porcentaje.is_finite() or not 0 <= descuento_porcentaje <= 100:
-        raise ValueError("El descuento debe estar entre 0 y 100%.")
+    descuento_porcentaje = validar_porcentaje(descuento_porcentaje)
     if descuento_porcentaje > 0 and destinos is not None and len(destinos) < 2:
         raise ValueError("El descuento solo se puede usar con dos o más destinos.")
 

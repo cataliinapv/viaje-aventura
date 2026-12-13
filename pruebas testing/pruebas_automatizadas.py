@@ -27,7 +27,7 @@ class FakeCursor:
         self.connection.queries.append((query, params, self.dictionary))
         if self.connection.error is not None:
             raise self.connection.error
-        if query.lstrip().upper().startswith("DELETE"):
+        if query.lstrip().upper().startswith(("DELETE", "UPDATE")):
             self.rowcount = self.connection.delete_rowcount
 
     def fetchone(self):
@@ -91,8 +91,9 @@ def test_clientes_crud_uses_split_name_columns_and_parameterized_queries():
         connection, "12.345.678-9", "Ana", "Pérez", "ana@example.test"
     ) == 41
     query, params, _ = _last_query(connection)
-    assert "INSERT INTO clientes (documento, nombre, apellido, correo, telefono)" in query
-    assert params == ("12.345.678-9", "Ana", "Pérez", "ana@example.test", None)
+    assert "INSERT INTO clientes" in query
+    assert str(UUID(params[0])) == params[0]
+    assert params[1:6] == ("12.345.678-9", "Ana", "Pérez", "ana@example.test", None)
     assert connection.commits == 1
 
     assert crud_clientes.obtener_cliente(connection, 41) == client
@@ -109,7 +110,8 @@ def test_clientes_crud_uses_split_name_columns_and_parameterized_queries():
     assert crud_clientes.actualizar_cliente(connection, 41, **update_values) == client
     query, params, _ = connection.queries[-2]
     assert "SET documento = %s, nombre = %s, apellido = %s" in query
-    assert params == (*update_values.values(), 41)
+    assert params[:5] == tuple(update_values.values())
+    assert params[-1] == 41
 
     crud_clientes.eliminar_cliente(connection, 41)
     assert _last_query(connection)[1] == (41,)
@@ -122,7 +124,7 @@ def test_clientes_crud_uses_split_name_columns_and_parameterized_queries():
     )
 
 
-def test_reservas_crud_generates_trace_code_and_preserves_decimal_dates():
+def referencia_antigua_reservas_crud_generates_trace_code_and_preserves_decimal_dates():
     reservation = {
         "id_reserva": 41,
         "codigo_trazabilidad": "trace",
@@ -262,7 +264,7 @@ def test_reservas_search_filters_and_cancellation():
         )
 
 
-def test_reservas_available_seats_exclude_current_reservation():
+def referencia_antigua_reservas_available_seats_exclude_current_reservation():
     connection = FakeConnection({"cupos_disponibles": 7})
 
     assert crud_reservas.obtener_cupos_disponibles(
@@ -278,7 +280,7 @@ def test_reservas_available_seats_exclude_current_reservation():
     assert params == (3,)
 
 
-def test_actualizar_reserva_adjusts_service_cupos_by_difference():
+def referencia_antigua_actualizar_reserva_adjusts_service_cupos_by_difference():
     reservation = {
         "id_reserva": 41,
         "id_cliente": 2,
@@ -314,7 +316,7 @@ def test_actualizar_reserva_adjusts_service_cupos_by_difference():
     assert service_params == (2, 3, 2)
 
 
-def test_servicios_crud_handles_active_flag_and_capacity():
+def referencia_antigua_servicios_crud_handles_active_flag_and_capacity():
     service = {
         "id_servicio": 41,
         "nombre": "Senderismo",
@@ -380,7 +382,7 @@ def test_servicios_crud_handles_active_flag_and_capacity():
     )
 
 
-def test_tarifas_crud_keeps_decimal_and_validity_dates():
+def referencia_antigua_tarifas_crud_keeps_decimal_and_validity_dates():
     tariff = {
         "id_tarifa": 41,
         "temporada": "Verano",
@@ -447,8 +449,8 @@ def test_usuarios_crud_hashes_password_and_does_not_return_hash():
     ) == 41
     query, params, _ = _last_query(connection)
     assert "password_hash" in query
-    assert params[4] != "clave-local-segura"
-    assert verify_password("clave-local-segura", params[4])
+    assert params[5] != "clave-local-segura"
+    assert verify_password("clave-local-segura", params[5])
 
     assert crud_usuarios.obtener_usuario(connection, 41) == employee
     assert crud_usuarios.listar_usuarios(connection) == [employee]
@@ -502,3 +504,84 @@ def test_mysql_write_error_rolls_back_and_closes_cursor():
 
     assert connection.commits == 0
     assert connection.rollbacks == 1
+
+
+# Pruebas actualizadas para el esquema con paquetes y cupos por fecha.
+# Las pruebas anteriores se conservan como referencia histórica, sin ejecutarse.
+def test_reservas_crear_calcula_total_y_guarda_cupos_por_fecha(monkeypatch):
+    conn = FakeConnection({"capacidad_maxima": 10})
+    verificar = []
+    monkeypatch.setattr(crud_reservas, "_validar_cupos_servicios", lambda *args: verificar.append(args))
+    monkeypatch.setattr(crud_reservas, "_tarifa_paquete_dia", lambda *args: Decimal("12.50"))
+    inicio, fin = date(2026, 12, 10), date(2026, 12, 11)
+    assert crud_reservas.crear_reserva(
+        conn, 2, 3, 4, 5, inicio, fin, 2, Decimal("12.50"), Decimal("999"),
+        cupos_por_fecha={inicio: 2, fin: 3},
+    ) == 41
+    inserts = [(query, params) for query, params, _ in conn.queries if "INSERT INTO reservas (" in query]
+    assert len(inserts) == 1
+    params = inserts[0][1]
+    assert str(UUID(params[0])) == params[0]
+    assert params[8] == 3  # máximo por fecha, no la suma de pasajeros
+    assert params[10] == Decimal("62.50")
+    assert len([q for q, _, _ in conn.queries if "INSERT INTO reservas_cupos_fecha" in q]) == 2
+    assert verificar and conn.commits == 1
+
+
+def test_reservas_disponibilidad_excluye_reserva_actual(monkeypatch):
+    conn = FakeConnection()
+    llamadas = []
+    monkeypatch.setattr(crud_reservas, "_validar_paquete_en_rango", lambda *args: None)
+    def disponibilidad(cursor, servicio, fecha, excluir=None):
+        llamadas.append((servicio, fecha, excluir))
+        return 7
+    monkeypatch.setattr(crud_reservas, "_cupos_disponibles_dia", disponibilidad)
+    assert crud_reservas.obtener_cupos_disponibles(conn, 3, date(2026, 12, 10), date(2026, 12, 12), 41) == 7
+    assert len(llamadas) == 3 and all(item[2] == 41 for item in llamadas)
+
+
+def test_actualizar_reserva_recalcula_y_excluye_su_propio_cupo(monkeypatch):
+    existente = {"id_servicio": 3, "id_paquete": None, "estado": "CONFIRMADA"}
+    conn = FakeConnection(existente)
+    verificaciones = []
+    monkeypatch.setattr(crud_reservas, "_validar_cupos_servicios", lambda *args: verificaciones.append(args))
+    monkeypatch.setattr(crud_reservas, "_tarifa_paquete_dia", lambda *args: Decimal("12.50"))
+    monkeypatch.setattr(crud_reservas, "obtener_reserva", lambda *args: existente)
+    assert crud_reservas.actualizar_reserva(
+        conn, 41, 2, 3, 4, 5, date(2026, 12, 10), date(2026, 12, 11),
+        4, Decimal("12.50"), Decimal("999"), "CONFIRMADA",
+    ) == existente
+    query, params = next((q, p) for q, p, _ in conn.queries if "UPDATE reservas\n" in q)
+    assert params[9] == Decimal("100.00")
+    assert verificaciones[0][-1] == 41
+    assert len([q for q, _, _ in conn.queries if "INSERT INTO reservas_cupos_fecha" in q]) == 2
+
+
+def test_servicios_crear_actualizar_y_validar_requeridos(monkeypatch):
+    conn = FakeConnection((0,))
+    monkeypatch.setattr(crud_servicios, "_guardar_cupos_por_fecha", lambda *args: None)
+    destinos_guardados = []
+    monkeypatch.setattr(crud_servicios, "_guardar_destinos_servicio", lambda *args: destinos_guardados.append(args))
+    inicio, fin = date(2026, 1, 1), date(2026, 12, 31)
+    destinos = {1: {"fecha_inicio": inicio, "fecha_fin": fin, "cupos_maximos": 10}}
+    assert crud_servicios.crear_servicio(conn, "Tour", "Desc", "09:00", inicio, fin, 10, id_tarifa=1, destinos=destinos) == 41
+    query, params, _ = conn.queries[0]
+    assert "INSERT INTO servicios_turisticos" in query and params[6:8] == (10, 10)
+    assert destinos_guardados
+    monkeypatch.setattr(crud_servicios, "obtener_servicio", lambda *args: {"id_servicio": 41})
+    assert crud_servicios.actualizar_servicio(conn, 41, "Tour", "Desc", "09:00", inicio, fin, 10, True, id_tarifa=1) == {"id_servicio": 41}
+    with pytest.raises(ValueError):
+        crud_servicios.crear_servicio(conn, "Tour", "Desc", "09:00", inicio, fin, 10, id_tarifa=1, destinos={})
+
+
+def test_tarifas_crud_precio_decimal_y_estado():
+    tariff = {"id_tarifa": 41, "temporada": "Verano", "precio_por_dia": Decimal("99.90"), "activa": True}
+    conn = FakeConnection(tariff, [tariff])
+    assert crud_tarifas.crear_tarifa(conn, "Verano", Decimal("99.90")) == 41
+    query, params, _ = _last_query(conn)
+    assert "INSERT INTO tarifas" in query and params[1:] == ("Verano", Decimal("99.90"), True)
+    assert crud_tarifas.obtener_tarifa(conn, 41) == tariff
+    assert crud_tarifas.listar_tarifas(conn) == [tariff]
+    assert crud_tarifas.actualizar_tarifa(conn, 41, "Verano", Decimal("99.90"), False) == tariff
+    crud_tarifas.eliminar_tarifa(conn, 41)
+    assert "SET activa = FALSE" in _last_query(conn)[0]

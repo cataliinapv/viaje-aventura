@@ -11,7 +11,10 @@ from typing import Literal
 from mysql.connector import Error, MySQLConnection
 
 from conexion import ReservaRepositorio
+from modelos import Cliente, Destino, Empleado, PaqueteTuristico, Reserva, Rol, ServicioTuristico, Tarifa
 from cruds import (
+    abstracciones,
+    auditoria,
     crud_clientes,
     crud_destinos,
     crud_paquetes,
@@ -22,6 +25,7 @@ from cruds import (
     crud_usuarios,
 )
 from cruds._db import Row
+from cruds.descuentos import validar_porcentaje
 
 
 BACKGROUND = "#F3F7F2"
@@ -101,6 +105,8 @@ MODULES = {
             ColumnSpec("nombre", "Nombre", 150),
             ColumnSpec("apellido", "Apellido", 150),
             ColumnSpec("activo", "Activo", 90),
+            ColumnSpec("intentos_fallidos", "Intentos", 90),
+            ColumnSpec("bloqueado_hasta", "Bloqueado hasta", 155),
             ColumnSpec("correo", "Correo", 220),
             ColumnSpec("telefono", "Teléfono", 140),
             ColumnSpec("fecha_inscripcion", "Inscripción", 155),
@@ -313,6 +319,8 @@ MODULES = {
             ColumnSpec("usuario", "Usuario", 150),
             ColumnSpec("nombre_rol", "Rol", 130),
             ColumnSpec("activo", "Activo", 90),
+            ColumnSpec("intentos_fallidos", "Intentos", 90),
+            ColumnSpec("bloqueado_hasta", "Bloqueado hasta", 155),
         ),
         fields=(
             FieldSpec("documento", "Documento"),
@@ -335,6 +343,34 @@ MODULES = {
         delete_row=crud_usuarios.eliminar_usuario,
     ),
 }
+
+
+def _crear_operaciones_modulos() -> dict[str, abstracciones.ModuloCRUD]:
+    """Construye implementaciones polimórficas para cada módulo."""
+    operaciones: dict[str, abstracciones.ModuloCRUD] = {}
+    modelos = {
+        "clientes": Cliente,
+        "usuarios": Empleado,
+        "roles": Rol,
+        "servicios": ServicioTuristico,
+        "tarifas": Tarifa,
+        "destinos": Destino,
+        "paquetes": PaqueteTuristico,
+        "reservas": Reserva,
+    }
+    for key, spec in MODULES.items():
+        clase = {
+            "reservas": abstracciones.ModuloCRUDReservas,
+            "paquetes": abstracciones.ModuloCRUDPaquetes,
+        }.get(key, abstracciones.ModuloCRUDFunciones)
+        operaciones[key] = clase(
+            spec.list_rows,
+            spec.create_row,
+            spec.update_row,
+            spec.delete_row,
+            modelo=modelos[key],
+        )
+    return operaciones
 
 _ALL_ACTIONS = frozenset({"view", "create", "edit", "delete"})
 ROLE_PERMISSIONS: dict[str, dict[str, frozenset[str]]] = {
@@ -416,13 +452,7 @@ def _parse_field(
             raise ValueError(f"«{field.label}» debe ser mayor que cero.")
         return result
     if field.kind == "discount":
-        try:
-            result = Decimal(value)
-        except InvalidOperation as exc:
-            raise ValueError(f"«{field.label}» debe ser un porcentaje numérico.") from exc
-        if not result.is_finite() or result < 0 or result > 100:
-            raise ValueError(f"«{field.label}» debe estar entre 0 y 100.")
-        return result
+        return validar_porcentaje(value, f"«{field.label}»")
     if field.kind == "date":
         try:
             return datetime.strptime(value, "%d-%m-%Y").date()
@@ -493,6 +523,7 @@ class TurismoApp:
         self.employee = employee
         self.role = str(employee["nombre_rol"]).strip().upper()
         self.permissions = ROLE_PERMISSIONS.get(self.role, {})
+        self.operaciones_modulos = _crear_operaciones_modulos()
         if not self.permissions:
             raise ValueError(f"El rol «{self.role}» no tiene permisos configurados.")
         self.on_logout = on_logout
@@ -607,6 +638,18 @@ class TurismoApp:
 
         actions = ttk.Frame(content, style="App.TFrame")
         actions.pack(fill="x", pady=(0, 14))
+        self.actions_frame = actions
+        self._build_actions()
+
+        self.table_frame = ttk.Frame(content, style="Panel.TFrame", padding=1)
+        self.table_frame.pack(fill="both", expand=True)
+        self.status = tk.StringVar(value="Listo")
+        ttk.Label(content, textvariable=self.status, style="Status.TLabel").pack(anchor="w", pady=(9, 0))
+
+    def _build_actions(self) -> None:
+        actions = self.actions_frame
+        for child in actions.winfo_children():
+            child.destroy()
         if self._can("create"):
             ttk.Button(
                 actions,
@@ -627,6 +670,13 @@ class TurismoApp:
                 style="Secondary.TButton",
                 command=self._edit_record,
             ).pack(side="left", padx=(9, 0))
+        if self.role == "ADMIN" and self.current_module in {"clientes", "usuarios"}:
+            ttk.Button(
+                actions,
+                text="Desbloquear cuenta",
+                style="Secondary.TButton",
+                command=self._unlock_account,
+            ).pack(side="left", padx=(9, 0))
         if self._can("delete"):
             ttk.Button(
                 actions,
@@ -634,12 +684,13 @@ class TurismoApp:
                 style="Danger.TButton",
                 command=self._delete_record,
             ).pack(side="left", padx=(9, 0))
+        ttk.Button(
+            actions,
+            text="Exportar Excel",
+            style="Secondary.TButton",
+            command=self._export_current_view,
+        ).pack(side="right", padx=(9, 0))
         ttk.Button(actions, text="Actualizar", style="Secondary.TButton", command=self._refresh).pack(side="right")
-
-        self.table_frame = ttk.Frame(content, style="Panel.TFrame", padding=1)
-        self.table_frame.pack(fill="both", expand=True)
-        self.status = tk.StringVar(value="Listo")
-        ttk.Label(content, textvariable=self.status, style="Status.TLabel").pack(anchor="w", pady=(9, 0))
 
     def _can(self, action: str, module: str | None = None) -> bool:
         module_key = module or self.current_module
@@ -651,10 +702,31 @@ class TurismoApp:
             return False
         return action in self.permissions.get(module_key, ())
 
+    def _columnas_visibles(self, spec: ModuleSpec) -> tuple[ColumnSpec, ...]:
+        """Oculta columnas internas cuando la vista pertenece a un cliente."""
+        if self.role != "CLIENTE":
+            return spec.columns
+        ocultas = {
+            "reservas": {"codigo_trazabilidad", "empleado_nombre"},
+            "servicios": {"codigo", "activo"},
+            "paquetes": {"codigo", "activo"},
+        }.get(self.current_module, set())
+        return tuple(column for column in spec.columns if column.key not in ocultas)
+
+    def _export_current_view(self) -> None:
+        if self.tree is None:
+            return
+        auditoria.exportar_treeview_excel(
+            self.tree,
+            parent=self.root,
+            nombre_sugerido=f"{self.current_module}.csv",
+        )
+
     def _select_module(self, key: str) -> None:
         if not self._can("view", key):
             return
         self.current_module = key
+        self._build_actions()
         spec = MODULES[key]
         self.page_title.configure(text=spec.title)
         self.page_description.configure(text=spec.description)
@@ -849,14 +921,15 @@ class TurismoApp:
         filters.columnconfigure(1, weight=1)
         search_entry.focus_set()
 
-        columns = tuple(column.key for column in spec.columns)
+        columnas_visibles = self._columnas_visibles(spec)
+        columns = tuple(column.key for column in columnas_visibles)
         tree = ttk.Treeview(
             self.table_frame,
             columns=columns,
             show="headings",
             selectmode="browse",
         )
-        for column in spec.columns:
+        for column in columnas_visibles:
             tree.heading(column.key, text=column.label)
             tree.column(column.key, width=column.width, minwidth=65, anchor="w")
         vertical = ttk.Scrollbar(self.table_frame, orient="vertical", command=tree.yview)
@@ -877,7 +950,7 @@ class TurismoApp:
         try:
             if self.current_module in {"servicios", "reservas", "paquetes"}:
                 crud_servicios.desactivar_servicios_incompletos(self.connection)
-            rows = spec.list_rows(self.connection)
+            rows = self.operaciones_modulos[self.current_module].listar(self.connection)
         except Error as exc:
             messagebox.showerror("Error de MySQL", str(exc), parent=self.root)
             return
@@ -971,7 +1044,7 @@ class TurismoApp:
                     row.get(column.key),
                     is_boolean=column.key in {"activo", "activa"},
                 )
-                for column in spec.columns
+                for column in self._columnas_visibles(spec)
             )
             self.tree.insert("", "end", iid=str(record_id), values=values)
         self.status.set(
@@ -1103,6 +1176,44 @@ class TurismoApp:
             return
         self._open_form(record)
 
+    def _unlock_account(self) -> None:
+        if self.role != "ADMIN" or self.current_module not in {"clientes", "usuarios"}:
+            return
+        record = self._selected_record()
+        if record is None:
+            messagebox.showinfo(
+                "Desbloquear cuenta",
+                "Selecciona un cliente o empleado.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Desbloquear cuenta",
+            "Se reiniciarán los intentos fallidos, se quitará el bloqueo y se activará la cuenta. ¿Continuar?",
+            parent=self.root,
+        ):
+            return
+        if self.current_module == "clientes":
+            table, key, record_id = "clientes", "id_cliente", int(record["id_cliente"])
+        else:
+            table, key, record_id = "empleados", "id_empleado", int(record["id_empleado"])
+        cursor = self.connection.cursor()
+        try:
+            extra = ", fecha_baja = NULL" if table == "clientes" else ""
+            cursor.execute(
+                f"UPDATE {table} SET intentos_fallidos = 0, bloqueado_hasta = NULL, activo = TRUE{extra} WHERE {key} = %s",
+                (record_id,),
+            )
+            self.connection.commit()
+        except Error as exc:
+            self.connection.rollback()
+            messagebox.showerror("No se pudo desbloquear", str(exc), parent=self.root)
+            return
+        finally:
+            cursor.close()
+        self._refresh()
+        messagebox.showinfo("Cuenta desbloqueada", "La cuenta ya puede iniciar sesión.", parent=self.root)
+
     def _view_record(self) -> None:
         record = self._selected_record()
         if record is None:
@@ -1149,7 +1260,7 @@ class TurismoApp:
 
         values_by_key = {
             column.key: (column.label, record.get(column.key))
-            for column in spec.columns
+            for column in self._columnas_visibles(spec)
         }
         if self.current_module == "reservas":
             passenger_details = record.get("detalles_pasajeros") or "Sin datos adicionales"
@@ -1216,7 +1327,7 @@ class TurismoApp:
         ):
             return
         try:
-            spec.delete_row(self.connection, record_id)
+            self.operaciones_modulos[self.current_module].eliminar(self.connection, record_id)
         except (Error, LookupError, ValueError) as exc:
             messagebox.showerror("No se pudo desactivar", str(exc), parent=self.root)
             return
@@ -2535,9 +2646,7 @@ class TurismoApp:
                     )
                     return
                 try:
-                    discount = Decimal(item_discount_var.get().strip() or "0")
-                    if not discount.is_finite() or not 0 <= discount <= 100:
-                        raise ValueError
+                    discount = validar_porcentaje(item_discount_var.get().strip() or "0")
                 except (InvalidOperation, ValueError):
                     messagebox.showerror(
                         "Descuento inválido", "Usa un porcentaje entre 0 y 100.", parent=editor
@@ -3069,11 +3178,15 @@ class TurismoApp:
                     values["password"] = password or None
 
                 if record is None:
-                    new_id = spec.create_row(self.connection, **values)
+                    new_id = self.operaciones_modulos[self.current_module].crear(
+                        self.connection, **values
+                    )
                     result_message = f"Registro creado con ID {new_id}."
                 else:
                     record_id = int(record[spec.id_field])
-                    spec.update_row(self.connection, record_id, **values)
+                    self.operaciones_modulos[self.current_module].actualizar(
+                        self.connection, record_id, **values
+                    )
                     result_message = "Cambios guardados."
             except (Error, LookupError, ValueError, InvalidOperation) as exc:
                 messagebox.showerror("No se pudo guardar", str(exc), parent=dialog)

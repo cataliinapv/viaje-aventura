@@ -1,4 +1,5 @@
 from uuid import uuid4
+from importlib import import_module
 
 from mysql.connector import Error, MySQLConnection
 
@@ -13,6 +14,10 @@ from cruds._db import (
 )
 from cruds._passwords import hash_password
 
+_auth = import_module("archivos de seguridad.auth_bash")
+normalize_security_answer = _auth.normalize_security_answer
+hash_security_answer = _auth.hash_security_answer
+
 
 def asegurar_esquema_acceso(connection: MySQLConnection) -> None:
     cursor = connection.cursor()
@@ -23,7 +28,10 @@ def asegurar_esquema_acceso(connection: MySQLConnection) -> None:
             FROM information_schema.columns
             WHERE table_schema = DATABASE()
               AND table_name = 'clientes'
-              AND column_name IN ('usuario', 'password_hash')
+              AND column_name IN (
+                  'usuario', 'password_hash', 'pregunta_seguridad',
+                  'respuesta_seguridad_hash'
+              )
             """
         )
         columns = {str(row[0]) for row in cursor.fetchall()}
@@ -34,6 +42,14 @@ def asegurar_esquema_acceso(connection: MySQLConnection) -> None:
         if "password_hash" not in columns:
             cursor.execute(
                 "ALTER TABLE clientes ADD COLUMN password_hash VARCHAR(255) NULL AFTER usuario"
+            )
+        if "pregunta_seguridad" not in columns:
+            cursor.execute(
+                "ALTER TABLE clientes ADD COLUMN pregunta_seguridad VARCHAR(255) NULL"
+            )
+        if "respuesta_seguridad_hash" not in columns:
+            cursor.execute(
+                "ALTER TABLE clientes ADD COLUMN respuesta_seguridad_hash VARCHAR(255) NULL"
             )
         cursor.execute(
             """
@@ -66,6 +82,8 @@ def crear_cliente(
     activo: bool = True,
     usuario: str | None = None,
     password: str | None = None,
+    pregunta_seguridad: str | None = None,
+    respuesta_seguridad: str | None = None,
 ) -> int:
     try:
         _, lastrowid = execute_write(
@@ -73,14 +91,17 @@ def crear_cliente(
             """
             INSERT INTO clientes (
                 codigo, documento, nombre, apellido, correo, telefono, activo,
-                usuario, password_hash
+                usuario, password_hash, pregunta_seguridad, respuesta_seguridad_hash
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 str(uuid4()), documento, nombre, apellido, correo, telefono, activo,
                 usuario.strip() if usuario else None,
                 hash_password(password) if password else None,
+                pregunta_seguridad.strip() if pregunta_seguridad else None,
+                hash_security_answer(normalize_security_answer(respuesta_seguridad))
+                if respuesta_seguridad else None,
             ),
         )
     except Error as exc:

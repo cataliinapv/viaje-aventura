@@ -2,15 +2,14 @@ from decimal import Decimal
 from uuid import uuid4
 
 from mysql.connector import Error, MySQLConnection
+from modelos import PaqueteTuristicoServicio
 
 from cruds._db import Row, fetch_all, fetch_one, required_insert_id
+from cruds.descuentos import validar_porcentaje
 
 
 def _validar_descuento(value: Decimal, label: str) -> Decimal:
-    descuento = Decimal(str(value))
-    if not descuento.is_finite() or not 0 <= descuento <= 100:
-        raise ValueError(f"{label} debe estar entre 0 y 100%.")
-    return descuento
+    return validar_porcentaje(value, label)
 
 
 def _guardar_servicios(cursor, id_paquete: int, servicios: dict[int, Decimal]) -> None:
@@ -29,13 +28,16 @@ def _guardar_servicios(cursor, id_paquete: int, servicios: dict[int, Decimal]) -
         if service is None or not bool(service[0]):
             raise ValueError("Todos los servicios del paquete deben estar activos.")
         descuento = _validar_descuento(descuento, "El descuento individual")
+        linea = PaqueteTuristicoServicio(
+            id_paquete=id_paquete, id_servicio=id_servicio, descuento_porcentaje=descuento,
+        )
         cursor.execute(
             """INSERT INTO paquetes_turisticos_servicios
                (id_paquete, id_servicio, descuento_porcentaje, activo)
                VALUES (%s, %s, %s, TRUE)
                ON DUPLICATE KEY UPDATE
                    descuento_porcentaje = VALUES(descuento_porcentaje), activo = TRUE""",
-            (id_paquete, id_servicio, descuento),
+            (linea.getIdPaquete(), linea.getIdServicio(), linea.getDescuentoPorcentaje()),
         )
 
 
@@ -104,7 +106,7 @@ def obtener_paquete(connection: MySQLConnection, id_paquete: int) -> Row | None:
 def listar_servicios_paquete(
     connection: MySQLConnection, id_paquete: int
 ) -> list[Row]:
-    return fetch_all(
+    filas = fetch_all(
         connection,
         """SELECT s.id_servicio, s.codigo, s.nombre, s.horario,
                   t.precio_por_dia AS tarifa_diaria,
@@ -116,6 +118,7 @@ def listar_servicios_paquete(
            ORDER BY s.nombre""",
         (id_paquete,),
     )
+    return [PaqueteTuristicoServicio.from_mapping(fila) for fila in filas]
 
 
 def actualizar_paquete(

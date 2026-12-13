@@ -15,7 +15,7 @@ class ReservaRepositorio:
     ) -> None:
         self.host = host or os.getenv("MYSQL_HOST", "127.0.0.1")
         self.user = user or os.getenv("MYSQL_USER", "root")
-        self.password = (
+        password_conexion = (
             password if password is not None else os.getenv("MYSQL_PASSWORD", "")
         )
         self.database = database or os.getenv("MYSQL_DATABASE", "viajes turismo")
@@ -25,7 +25,7 @@ class ReservaRepositorio:
 
         if not self.user:
             raise ValueError("Configura MYSQL_USER antes de conectarte.")
-        if not self.password and self.host not in ("localhost", "127.0.0.1", "::1"):
+        if not password_conexion and self.host not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("Configura MYSQL_PASSWORD para conexiones remotas.")
         if not self.ssl_ca:
             raise ValueError(
@@ -35,7 +35,7 @@ class ReservaRepositorio:
         self.conexion: MySQLConnection = mysql.connector.connect(
             host=self.host,
             user=self.user,
-            password=self.password,
+            password=password_conexion,
             database=self.database,
             ssl_ca=self.ssl_ca,
             ssl_verify_cert=True,

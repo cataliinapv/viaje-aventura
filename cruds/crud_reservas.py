@@ -1,9 +1,11 @@
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import uuid4
 
 from mysql.connector import Error, MySQLConnection
+from modelos import ReservaCupoPersona, ReservaPaqueteServicio, ReservaCupoFecha
+from cruds.descuentos import validar_porcentaje
 
 from cruds._db import (
     Row,
@@ -72,6 +74,12 @@ def _guardar_info_cupos(
     if not pasajeros:
         return
     for numero, pasajero in enumerate(pasajeros, start=1):
+        cupo = ReservaCupoPersona(
+            id_reserva=id_reserva, numero_cupo=numero,
+            nombre=pasajero.get("nombre", "").strip() or None,
+            apellido=pasajero.get("apellido", "").strip() or None,
+            documento=pasajero.get("documento", "").strip() or None,
+        )
         cursor.execute(
             """
             INSERT INTO reservas_cupos_personas
@@ -79,11 +87,8 @@ def _guardar_info_cupos(
             VALUES (%s, %s, %s, %s, %s)
             """,
             (
-                id_reserva,
-                numero,
-                pasajero.get("nombre", "").strip() or None,
-                pasajero.get("apellido", "").strip() or None,
-                pasajero.get("documento", "").strip() or None,
+                cupo.getIdReserva(), cupo.getNumeroCupo(), cupo.getNombre(),
+                cupo.getApellido(), cupo.getDocumento(),
             ),
         )
 
@@ -91,7 +96,7 @@ def _guardar_info_cupos(
 def obtener_info_cupos(
     connection: MySQLConnection, id_reserva: int
 ) -> list[Row]:
-    return fetch_all(
+    filas = fetch_all(
         connection,
         """
         SELECT numero_cupo, nombre, apellido, documento
@@ -101,6 +106,7 @@ def obtener_info_cupos(
         """,
         (id_reserva,),
     )
+    return [ReservaCupoPersona.from_mapping(fila) for fila in filas]
 
 
 def _fechas_incluidas(fecha_inicio: date, fecha_fin: date) -> list[date]:
@@ -143,7 +149,7 @@ def _cupos_disponibles_dia(
               WHERE rps.id_reserva = r.id_reserva
                 AND rps.id_servicio = s.id_servicio AND rps.activo = TRUE
           ))
-         AND r.estado = 'CONFIRMADA'
+         AND r.estado IN ('CONFIRMADA', 'POR CONFIRMAR')
          AND r.fecha_inicio <= %s
          AND r.fecha_fin >= %s
          AND (
@@ -220,7 +226,7 @@ def _cupos_disponibles_dia(
                                   AND rps.id_servicio = sd.id_servicio
                                   AND rps.activo = TRUE
                              ))
-                             AND r.estado = 'CONFIRMADA'
+                             AND r.estado IN ('CONFIRMADA', 'POR CONFIRMAR')
                              AND r.fecha_inicio <= %s
                              AND r.fecha_fin >= %s
                              AND (
@@ -311,6 +317,13 @@ def _costo_destinos_dia(
 def aplicar_descuento_paquete(
     costo: Decimal, descuento_porcentaje: Decimal, cantidad_destinos: int
 ) -> Decimal:
+    descuento_porcentaje = validar_porcentaje(descuento_porcentaje)
+    try:
+        costo = Decimal(str(costo))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("El costo debe ser un monto no negativo.") from exc
+    if not costo.is_finite() or costo < 0:
+        raise ValueError("El costo debe ser un monto no negativo.")
     if cantidad_destinos < 2 or descuento_porcentaje <= 0:
         return costo
     return (costo * (Decimal("100") - descuento_porcentaje) / Decimal("100")).quantize(
@@ -394,6 +407,11 @@ def _guardar_lineas_paquete(
     cursor: Any, id_reserva: int, servicios: list[Row]
 ) -> None:
     for servicio in servicios:
+        linea = ReservaPaqueteServicio(
+            id_reserva=id_reserva, id_servicio=int(servicio["id_servicio"]),
+            tarifa_diaria_congelada=Decimal(str(servicio["tarifa_diaria"])),
+            descuento_porcentaje=Decimal(str(servicio["descuento_porcentaje"] or 0)),
+        )
         cursor.execute(
             """INSERT INTO reservas_paquetes_servicios
                (id_reserva, id_servicio, tarifa_diaria_congelada,
@@ -403,10 +421,8 @@ def _guardar_lineas_paquete(
                    tarifa_diaria_congelada = VALUES(tarifa_diaria_congelada),
                    descuento_porcentaje = VALUES(descuento_porcentaje), activo = TRUE""",
             (
-                id_reserva,
-                int(servicio["id_servicio"]),
-                Decimal(str(servicio["tarifa_diaria"])),
-                Decimal(str(servicio["descuento_porcentaje"] or 0)),
+                linea.getIdReserva(), linea.getIdServicio(),
+                linea.getTarifaDiariaCongelada(), linea.getDescuentoPorcentaje(),
             ),
         )
 
@@ -499,6 +515,8 @@ def crear_reserva(
             precio_por_fecha[fecha] * cantidad
             for fecha, cantidad in cantidades_por_fecha.items()
         )
+        if tarifa_congelada <= 0 or total_calculado <= 0:
+            raise ValueError("La reserva debe tener una tarifa y un total mayores que cero. Revisa los descuentos aplicados.")
 
         insert_con_paquete = """
             INSERT INTO reservas (
@@ -593,13 +611,14 @@ def crear_reserva(
             _guardar_lineas_paquete(cursor, lastrowid, package_services)
         _guardar_info_cupos(cursor, lastrowid, pasajeros)
         for fecha, cantidad_dia in cantidades_por_fecha.items():
+            cupo = ReservaCupoFecha(id_reserva=lastrowid, fecha=fecha, cantidad_cupos=cantidad_dia)
             cursor.execute(
                 """
                 INSERT INTO reservas_cupos_fecha (
                     id_reserva, fecha, cantidad_cupos, activo
                 ) VALUES (%s, %s, %s, TRUE)
                 """,
-                (lastrowid, fecha, cantidad_dia),
+                (cupo.getIdReserva(), cupo.getFecha(), cupo.getCantidadCupos()),
             )
         connection.commit()
         return lastrowid
@@ -641,7 +660,8 @@ def obtener_cupos_reservados_por_fecha(
             """,
             (id_reserva,),
         )
-        return {row["fecha"]: int(row["cantidad_cupos"]) for row in cursor.fetchall()}
+        cupos = [ReservaCupoFecha.from_mapping(row) for row in cursor.fetchall()]
+        return {cupo.getFecha(): int(cupo.getCantidadCupos()) for cupo in cupos}
     finally:
         cursor.close()
 
@@ -947,6 +967,8 @@ def actualizar_reserva(
             precio_por_fecha[fecha] * cantidad
             for fecha, cantidad in cantidades_por_fecha.items()
         )
+        if tarifa_congelada <= 0 or total_calculado <= 0:
+            raise ValueError("La reserva debe tener una tarifa y un total mayores que cero. Revisa los descuentos aplicados.")
 
         update_con_paquete = """
             UPDATE reservas
@@ -1051,6 +1073,7 @@ def actualizar_reserva(
         if id_paquete is not None:
             _guardar_lineas_paquete(cursor, id_reserva, package_services)
         for fecha, cantidad_dia in cantidades_por_fecha.items():
+            cupo = ReservaCupoFecha(id_reserva=id_reserva, fecha=fecha, cantidad_cupos=cantidad_dia)
             cursor.execute(
                 """
                 INSERT INTO reservas_cupos_fecha (
@@ -1059,7 +1082,7 @@ def actualizar_reserva(
                 ON DUPLICATE KEY UPDATE
                     cantidad_cupos = VALUES(cantidad_cupos), activo = TRUE
                 """,
-                (id_reserva, fecha, cantidad_dia),
+                (cupo.getIdReserva(), cupo.getFecha(), cupo.getCantidadCupos()),
             )
         connection.commit()
         return require_updated_row(

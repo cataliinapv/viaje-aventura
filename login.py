@@ -1,4 +1,6 @@
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from tkinter import messagebox, ttk
 import tkinter as tk
 
@@ -9,6 +11,14 @@ from cruds import crud_clientes
 from cruds import crud_reservas
 from cruds._db import Row, fetch_one
 from cruds._passwords import hash_password, verify_password
+_auth = import_module("archivos de seguridad.auth_bash")
+LOCKOUT_MINUTES = _auth.LOCKOUT_MINUTES
+MAX_FAILED_ATTEMPTS = _auth.MAX_FAILED_ATTEMPTS
+SESSION_HOURS = _auth.SESSION_HOURS
+create_session_token = _auth.create_session_token
+dummy_password_hash = _auth.dummy_password_hash
+hash_session_token = _auth.hash_session_token
+normalize_security_answer = _auth.normalize_security_answer
 
 
 BACKGROUND = "#F3F7F2"
@@ -22,41 +32,398 @@ AuthenticatedCallback = Callable[[Row], None]
 CloseCallback = Callable[[], None]
 
 
+def _leer_acceso(connection: MySQLConnection, query: str, params: tuple = ()) -> Row | None:
+    """Cierra solo la transacción de lectura que esta función haya iniciado."""
+    ya_habia_transaccion = connection.in_transaction
+    try:
+        return fetch_one(connection, query, params)
+    finally:
+        if not ya_habia_transaccion and connection.in_transaction:
+            connection.rollback()
+
+
+def _ahora_utc_sin_zona() -> datetime:
+    """Hora UTC sin tzinfo, compatible con columnas MySQL DATETIME."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _esta_bloqueado(bloqueado_hasta: object, ahora: datetime) -> bool:
+    if not isinstance(bloqueado_hasta, datetime):
+        return False
+    if bloqueado_hasta.tzinfo is not None:
+        bloqueado_hasta = bloqueado_hasta.replace(tzinfo=None)
+    return ahora < bloqueado_hasta
+
+
+def _registrar_fallo(cursor: object, tabla: str, clave: str, valor: int, ahora: datetime) -> None:
+    # El registro está bloqueado con SELECT ... FOR UPDATE en la transacción
+    # de autenticación, evitando perder incrementos concurrentes.
+    cursor.execute(
+        f"UPDATE {tabla} SET intentos_fallidos = intentos_fallidos + 1 WHERE {clave} = %s",
+        (valor,),
+    )
+    cursor.execute(
+        f"SELECT intentos_fallidos FROM {tabla} WHERE {clave} = %s",
+        (valor,),
+    )
+    row = cursor.fetchone()
+    intentos = int(row[0] if not isinstance(row, dict) else row["intentos_fallidos"])
+    bloqueado_hasta = (
+        ahora + timedelta(minutes=LOCKOUT_MINUTES)
+        if intentos >= MAX_FAILED_ATTEMPTS
+        else None
+    )
+    cursor.execute(
+        f"UPDATE {tabla} SET bloqueado_hasta = %s WHERE {clave} = %s",
+        (bloqueado_hasta, valor),
+    )
+
+
+def _crear_sesion(cursor: object, tipo: str, id_empleado: int | None, id_cliente: int | None) -> tuple[str, datetime, int]:
+    token = create_session_token()
+    expira = _ahora_utc_sin_zona() + timedelta(hours=SESSION_HOURS)
+    cursor.execute(
+        """
+        INSERT INTO sesiones_autenticacion
+            (tipo_usuario, id_empleado, id_cliente, token_hash, expira_en, revocada)
+        VALUES (%s, %s, %s, %s, %s, FALSE)
+        """,
+        (tipo, id_empleado, id_cliente, hash_session_token(token), expira),
+    )
+    return token, expira, int(cursor.lastrowid)
+
+
+def revocar_sesion(connection: MySQLConnection, token: str | None) -> None:
+    if not token:
+        return
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            "UPDATE sesiones_autenticacion SET revocada = TRUE WHERE token_hash = %s",
+            (hash_session_token(token),),
+        )
+        connection.commit()
+    finally:
+        cursor.close()
+
+
+def validar_sesion(connection: MySQLConnection, token: str | None) -> bool:
+    """Valida existencia, expiración, revocación y estado de la cuenta."""
+    if not token:
+        return False
+    ya_habia_transaccion = connection.in_transaction
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT s.id_sesion, s.tipo_usuario, s.expira_en, s.revocada,
+                   e.activo AS empleado_activo, r.activo AS rol_activo,
+                   c.activo AS cliente_activo, c.fecha_baja
+            FROM sesiones_autenticacion AS s
+            LEFT JOIN empleados AS e ON e.id_empleado = s.id_empleado
+            LEFT JOIN roles AS r ON r.id_rol = e.id_rol
+            LEFT JOIN clientes AS c ON c.id_cliente = s.id_cliente
+            WHERE s.token_hash = %s
+            """,
+            (hash_session_token(token),),
+        )
+        session = cursor.fetchone()
+        if not session or bool(session["revocada"]):
+            return False
+        expira = session["expira_en"]
+        if expira.tzinfo is not None:
+            expira = expira.replace(tzinfo=None)
+        if _ahora_utc_sin_zona() >= expira:
+            cursor.execute(
+                "UPDATE sesiones_autenticacion SET revocada = TRUE WHERE id_sesion = %s",
+                (session["id_sesion"],),
+            )
+            connection.commit()
+            return False
+        if session["tipo_usuario"] == "EMPLEADO":
+            return bool(session["empleado_activo"] and session["rol_activo"])
+        return bool(session["cliente_activo"] and session["fecha_baja"] is None)
+    finally:
+        cursor.close()
+        if not ya_habia_transaccion and connection.in_transaction:
+            connection.rollback()
+
+
+def obtener_bloqueo(
+    connection: MySQLConnection, modo: str, identificador: str
+) -> datetime | None:
+    tabla, columna = ("clientes", "usuario") if modo == "cliente" else ("empleados", "documento")
+    ya_habia_transaccion = connection.in_transaction
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            f"SELECT bloqueado_hasta FROM {tabla} WHERE {columna} = %s",
+            (identificador.strip(),),
+        )
+        row = cursor.fetchone()
+        return row["bloqueado_hasta"] if row else None
+    finally:
+        cursor.close()
+        if not ya_habia_transaccion and connection.in_transaction:
+            connection.rollback()
+
+
+def restablecer_password_admin(
+    connection: MySQLConnection,
+    documento_admin: str,
+    password_admin: str,
+    tipo_objetivo: str,
+    identificador_objetivo: str,
+    nueva_password: str,
+) -> None:
+    """Restablece una contraseña solo tras validar una cuenta ADMIN activa."""
+    if len(nueva_password) < 8:
+        raise ValueError("La nueva contraseña debe tener al menos 8 caracteres.")
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute(
+            """
+            SELECT e.id_empleado, e.password_hash, e.bloqueado_hasta
+            FROM empleados AS e
+            JOIN roles AS r ON r.id_rol = e.id_rol
+            WHERE e.documento = %s AND e.activo = TRUE
+              AND r.nombre_rol = 'ADMIN' AND r.activo = TRUE
+            FOR UPDATE
+            """,
+            (documento_admin.strip(),),
+        )
+        admin = cursor.fetchone()
+        ahora = _ahora_utc_sin_zona()
+        if not admin:
+            verify_password(password_admin, dummy_password_hash())
+            raise ValueError("Las credenciales del administrador no son válidas.")
+        if _esta_bloqueado(admin["bloqueado_hasta"], ahora):
+            verify_password(password_admin, dummy_password_hash())
+            raise ValueError("Las credenciales del administrador no son válidas.")
+        if not verify_password(password_admin, str(admin["password_hash"] or "")):
+            _registrar_fallo(cursor, "empleados", "id_empleado", int(admin["id_empleado"]), ahora)
+            connection.commit()
+            raise ValueError("Las credenciales del administrador no son válidas.")
+        cursor.execute(
+            "UPDATE empleados SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id_empleado = %s",
+            (admin["id_empleado"],),
+        )
+
+        if tipo_objetivo == "cliente":
+            tabla, columna, id_columna = "clientes", "usuario", "id_cliente"
+        else:
+            tabla, columna, id_columna = "empleados", "documento", "id_empleado"
+        cursor.execute(
+            f"SELECT {id_columna} FROM {tabla} WHERE {columna} = %s FOR UPDATE",
+            (identificador_objetivo.strip(),),
+        )
+        target = cursor.fetchone()
+        if not target:
+            raise ValueError("No se encontró la cuenta que quieres recuperar.")
+        target_id = int(target[id_columna])
+        cursor.execute(
+            f"UPDATE {tabla} SET password_hash = %s, intentos_fallidos = 0, bloqueado_hasta = NULL WHERE {id_columna} = %s",
+            (hash_password(nueva_password), target_id),
+        )
+        cursor.execute(
+            f"UPDATE sesiones_autenticacion SET revocada = TRUE WHERE {id_columna.replace('id_', 'id_')} = %s",
+            (target_id,),
+        )
+        connection.commit()
+    except (Error, ValueError):
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+def obtener_pregunta_seguridad(connection: MySQLConnection, usuario: str) -> str | None:
+    row = _leer_acceso(connection,
+        "SELECT pregunta_seguridad FROM clientes WHERE usuario = %s AND activo = TRUE",
+        (usuario.strip(),))
+    return str(row["pregunta_seguridad"]) if row and row.get("pregunta_seguridad") else None
+
+
+def recuperar_password_cliente(
+    connection: MySQLConnection,
+    usuario: str,
+    respuesta: str,
+    nueva_password: str,
+) -> None:
+    if len(nueva_password) < 8:
+        raise ValueError("La nueva contraseña debe tener al menos 8 caracteres.")
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute(
+            """
+            SELECT id_cliente, respuesta_seguridad_hash, activo, fecha_baja, bloqueado_hasta
+            FROM clientes
+            WHERE usuario = %s
+            FOR UPDATE
+            """,
+            (usuario.strip(),),
+        )
+        client = cursor.fetchone()
+        ahora = _ahora_utc_sin_zona()
+        if not client or not client["activo"] or client["fecha_baja"] is not None or not client["respuesta_seguridad_hash"]:
+            verify_password(normalize_security_answer(respuesta), dummy_password_hash())
+            raise ValueError("No se pudo validar la respuesta de seguridad.")
+        if _esta_bloqueado(client["bloqueado_hasta"], ahora):
+            verify_password(normalize_security_answer(respuesta), dummy_password_hash())
+            raise ValueError("No se pudo validar la respuesta de seguridad.")
+        if not verify_password(normalize_security_answer(respuesta), str(client["respuesta_seguridad_hash"])):
+            _registrar_fallo(cursor, "clientes", "id_cliente", int(client["id_cliente"]), ahora)
+            connection.commit()
+            raise ValueError("La respuesta de seguridad no es correcta.")
+        client_id = int(client["id_cliente"])
+        cursor.execute(
+            """
+            UPDATE clientes
+            SET password_hash = %s, intentos_fallidos = 0, bloqueado_hasta = NULL
+            WHERE id_cliente = %s
+            """,
+            (hash_password(nueva_password), client_id),
+        )
+        cursor.execute(
+            "UPDATE sesiones_autenticacion SET revocada = TRUE WHERE id_cliente = %s",
+            (client_id,),
+        )
+        connection.commit()
+    except (Error, ValueError):
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+def asegurar_esquema_credenciales(connection: MySQLConnection) -> None:
+    """Prepara columnas de bloqueo y la tabla de sesiones si faltan."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute("SELECT DATABASE()")
+        database = cursor.fetchone()[0]
+        for table in ("empleados", "clientes"):
+            cursor.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = %s
+                  AND column_name IN ('intentos_fallidos', 'bloqueado_hasta')
+                """,
+                (database, table),
+            )
+            columns = {row[0] for row in cursor.fetchall()}
+            if "intentos_fallidos" not in columns:
+                cursor.execute(
+                    f"ALTER TABLE {table} ADD COLUMN intentos_fallidos INT NOT NULL DEFAULT 0"
+                )
+            if "bloqueado_hasta" not in columns:
+                cursor.execute(
+                    f"ALTER TABLE {table} ADD COLUMN bloqueado_hasta DATETIME NULL DEFAULT NULL"
+                )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sesiones_autenticacion (
+                id_sesion INT NOT NULL AUTO_INCREMENT,
+                tipo_usuario ENUM('EMPLEADO', 'CLIENTE') NOT NULL,
+                id_empleado INT NULL,
+                id_cliente INT NULL,
+                token_hash CHAR(64) NOT NULL,
+                expira_en DATETIME NOT NULL,
+                revocada BOOLEAN NOT NULL DEFAULT FALSE,
+                creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id_sesion),
+                UNIQUE KEY uq_sesion_token_hash (token_hash),
+                KEY fk_sesion_empleado (id_empleado),
+                KEY fk_sesion_cliente (id_cliente),
+                KEY idx_sesiones_expiracion (expira_en, revocada),
+                CONSTRAINT fk_sesion_empleado FOREIGN KEY (id_empleado)
+                    REFERENCES empleados (id_empleado) ON UPDATE CASCADE,
+                CONSTRAINT fk_sesion_cliente FOREIGN KEY (id_cliente)
+                    REFERENCES clientes (id_cliente) ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """
+        )
+        connection.commit()
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
 def autenticar_cliente(
     connection: MySQLConnection, usuario: str, password: str
 ) -> Row | None:
-    client = fetch_one(
-        connection,
-        """
-        SELECT c.id_cliente, c.documento, c.nombre, c.apellido, c.usuario,
-               c.password_hash,
-               (
-                   SELECT e.id_empleado
-                   FROM empleados AS e
-                   WHERE e.activo = TRUE
-                   ORDER BY e.id_empleado
-                   LIMIT 1
-               ) AS id_empleado
-        FROM clientes AS c
-        WHERE c.usuario = %s AND c.activo = TRUE
-        """,
-        (usuario.strip(),),
-    )
-    if (
-        client is None
-        or client["id_empleado"] is None
-        or not verify_password(password, str(client["password_hash"]))
-    ):
-        return None
-    return {
-        "id_cliente": int(client["id_cliente"]),
-        "documento": client["documento"],
-        "nombre": client["nombre"],
-        "apellido": client["apellido"],
-        "usuario": client["usuario"],
-        "id_empleado": int(client["id_empleado"]),
-        "nombre_rol": "CLIENTE",
-    }
+    ahora = _ahora_utc_sin_zona()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute(
+            """
+            SELECT c.id_cliente, c.documento, c.nombre, c.apellido, c.usuario,
+                   c.password_hash, c.activo, c.fecha_baja,
+                   c.intentos_fallidos, c.bloqueado_hasta,
+                   (
+                       SELECT e.id_empleado
+                       FROM empleados AS e
+                       WHERE e.activo = TRUE
+                       ORDER BY e.id_empleado
+                       LIMIT 1
+                   ) AS id_empleado
+            FROM clientes AS c
+            WHERE c.usuario = %s
+            FOR UPDATE
+            """,
+            (usuario.strip(),),
+        )
+        client = cursor.fetchone()
+        if client is None:
+            verify_password(password, dummy_password_hash())
+            connection.rollback()
+            return None
+        if _esta_bloqueado(client["bloqueado_hasta"], ahora):
+            verify_password(password, dummy_password_hash())
+            connection.rollback()
+            return None
+        if not bool(client["activo"]) or client["fecha_baja"] is not None:
+            verify_password(password, dummy_password_hash())
+            connection.rollback()
+            return None
+        if client["id_empleado"] is None or not verify_password(
+            password, str(client["password_hash"] or "")
+        ):
+            _registrar_fallo(cursor, "clientes", "id_cliente", int(client["id_cliente"]), ahora)
+            connection.commit()
+            return None
+
+        cursor.execute(
+            "UPDATE clientes SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id_cliente = %s",
+            (client["id_cliente"],),
+        )
+        token, expira, id_sesion = _crear_sesion(
+            cursor, "CLIENTE", None, int(client["id_cliente"])
+        )
+        connection.commit()
+        return {
+            "id_cliente": int(client["id_cliente"]),
+            "documento": client["documento"],
+            "nombre": client["nombre"],
+            "apellido": client["apellido"],
+            "usuario": client["usuario"],
+            "id_empleado": int(client["id_empleado"]),
+            "nombre_rol": "CLIENTE",
+            "token_sesion": token,
+            "id_sesion": id_sesion,
+            "expira_en": expira,
+        }
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 def registrar_cliente(
@@ -69,11 +436,15 @@ def registrar_cliente(
     telefono: str | None,
     password: str,
     confirmacion: str,
+    pregunta_seguridad: str,
+    respuesta_seguridad: str,
 ) -> int:
     if not usuario.strip():
         raise ValueError("Ingresa un nombre de usuario.")
     if password != confirmacion:
         raise ValueError("Las contraseñas no coinciden.")
+    if not pregunta_seguridad.strip() or not respuesta_seguridad.strip():
+        raise ValueError("Configura una pregunta y respuesta de seguridad.")
     try:
         return crud_clientes.crear_cliente(
             connection,
@@ -85,6 +456,8 @@ def registrar_cliente(
             True,
             usuario.strip(),
             password,
+            pregunta_seguridad.strip(),
+            normalize_security_answer(respuesta_seguridad),
         )
     except Error as exc:
         if getattr(exc, "errno", None) == 1054:
@@ -98,36 +471,67 @@ def registrar_cliente(
 def autenticar_empleado(
     connection: MySQLConnection, documento: str, password: str
 ) -> Row | None:
-    employee = fetch_one(
-        connection,
-        """
-        SELECT e.id_empleado, e.documento, e.nombre, e.apellido, e.usuario,
-               e.id_rol, e.activo, e.password_hash, r.nombre_rol
-        FROM empleados AS e
-        JOIN roles AS r ON r.id_rol = e.id_rol
-        WHERE e.documento = %s
-        """,
-        (documento.strip(),),
-    )
-    if (
-        employee is None
-        or not bool(employee["activo"])
-        or not verify_password(password, str(employee["password_hash"]))
-    ):
-        return None
-
-    return {
-        key: employee[key]
-        for key in (
-            "id_empleado",
-            "documento",
-            "nombre",
-            "apellido",
-            "usuario",
-            "id_rol",
-            "nombre_rol",
+    ahora = _ahora_utc_sin_zona()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute(
+            """
+            SELECT e.id_empleado, e.documento, e.nombre, e.apellido, e.usuario,
+                   e.id_rol, e.activo, e.password_hash, e.intentos_fallidos,
+                   e.bloqueado_hasta, r.nombre_rol, r.activo AS rol_activo
+            FROM empleados AS e
+            JOIN roles AS r ON r.id_rol = e.id_rol
+            WHERE e.documento = %s
+            FOR UPDATE
+            """,
+            (documento.strip(),),
         )
-    }
+        employee = cursor.fetchone()
+        if employee is None:
+            verify_password(password, dummy_password_hash())
+            connection.rollback()
+            return None
+        if _esta_bloqueado(employee["bloqueado_hasta"], ahora):
+            verify_password(password, dummy_password_hash())
+            connection.rollback()
+            return None
+        if not bool(employee["activo"]) or not bool(employee["rol_activo"]):
+            verify_password(password, dummy_password_hash())
+            connection.rollback()
+            return None
+        if not verify_password(password, str(employee["password_hash"] or "")):
+            _registrar_fallo(
+                cursor, "empleados", "id_empleado", int(employee["id_empleado"]), ahora
+            )
+            connection.commit()
+            return None
+
+        cursor.execute(
+            "UPDATE empleados SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id_empleado = %s",
+            (employee["id_empleado"],),
+        )
+        token, expira, id_sesion = _crear_sesion(
+            cursor, "EMPLEADO", int(employee["id_empleado"]), None
+        )
+        connection.commit()
+        return {
+            key: employee[key]
+            for key in (
+                "id_empleado",
+                "documento",
+                "nombre",
+                "apellido",
+                "usuario",
+                "id_rol",
+                "nombre_rol",
+            )
+        } | {"token_sesion": token, "id_sesion": id_sesion, "expira_en": expira}
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 def configurar_primer_admin(
@@ -191,7 +595,7 @@ def configurar_primer_admin(
 
 
 def _hay_admin_configurado(connection: MySQLConnection) -> bool:
-    row = fetch_one(
+    row = _leer_acceso(
         connection,
         """
         SELECT EXISTS (
@@ -343,6 +747,17 @@ class LoginWindow:
             font=("Segoe UI", 11),
         )
         password_entry.pack(fill="x", pady=(5, 18))
+        show_password = tk.BooleanVar(value=False)
+
+        def toggle_password() -> None:
+            password_entry.configure(show="" if show_password.get() else "*")
+
+        ttk.Checkbutton(
+            card,
+            text="Mostrar contraseña",
+            variable=show_password,
+            command=toggle_password,
+        ).pack(anchor="w", pady=(0, 10))
         ttk.Button(
             card,
             text="Iniciar sesión",
@@ -355,10 +770,20 @@ class LoginWindow:
                 text="Crear cuenta de cliente",
                 command=self._open_client_registration,
             ).pack(fill="x", pady=(10, 0))
+            ttk.Button(
+                card,
+                text="Recuperar contraseña",
+                command=self._open_client_password_recovery,
+            ).pack(fill="x", pady=(10, 0))
         ttk.Button(
             card,
             text="Volver",
             command=self.on_back,
+        ).pack(fill="x", pady=(10, 0))
+        ttk.Button(
+            card,
+            text="Restablecer contraseña (ADMIN)",
+            command=self._open_password_recovery,
         ).pack(fill="x", pady=(10, 0))
         document_entry.bind("<Return>", lambda _event: password_entry.focus_set())
         password_entry.bind("<Return>", lambda _event: self._login())
@@ -366,6 +791,70 @@ class LoginWindow:
         self.setup_button_frame = ttk.Frame(frame, style="Login.TFrame")
         if self.mode == "empleado":
             self.setup_button_frame.pack(fill="x", pady=(18, 0))
+
+    def _open_password_recovery(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Restablecer contraseña")
+        dialog.geometry("500x560")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=(24, 20))
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="Restablecimiento autorizado por ADMIN",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(anchor="w", pady=(0, 12))
+
+        values: dict[str, tk.StringVar] = {}
+        definitions = (
+            ("admin_documento", "Documento del administrador", False),
+            ("admin_password", "Contraseña del administrador", True),
+        )
+        for key, label, secret in definitions:
+            values[key] = tk.StringVar()
+            ttk.Label(frame, text=label).pack(anchor="w", pady=(6, 2))
+            ttk.Entry(frame, textvariable=values[key], show="*" if secret else "").pack(fill="x")
+
+        ttk.Label(frame, text="Tipo de cuenta a recuperar").pack(anchor="w", pady=(12, 2))
+        target_type = tk.StringVar(value="cliente")
+        ttk.Combobox(
+            frame,
+            textvariable=target_type,
+            values=("cliente", "empleado"),
+            state="readonly",
+        ).pack(fill="x")
+        values["target"] = tk.StringVar()
+        ttk.Label(frame, text="Usuario del cliente o documento del empleado").pack(anchor="w", pady=(10, 2))
+        ttk.Entry(frame, textvariable=values["target"]).pack(fill="x")
+        values["new_password"] = tk.StringVar()
+        ttk.Label(frame, text="Nueva contraseña (mínimo 8 caracteres)").pack(anchor="w", pady=(10, 2))
+        ttk.Entry(frame, textvariable=values["new_password"], show="*").pack(fill="x")
+        values["confirm"] = tk.StringVar()
+        ttk.Label(frame, text="Confirmar nueva contraseña").pack(anchor="w", pady=(10, 2))
+        ttk.Entry(frame, textvariable=values["confirm"], show="*").pack(fill="x")
+
+        def save() -> None:
+            if values["new_password"].get() != values["confirm"].get():
+                messagebox.showerror("Contraseñas distintas", "Las contraseñas no coinciden.", parent=dialog)
+                return
+            try:
+                restablecer_password_admin(
+                    self.repository.conexion,
+                    values["admin_documento"].get(),
+                    values["admin_password"].get(),
+                    target_type.get(),
+                    values["target"].get(),
+                    values["new_password"].get(),
+                )
+            except (Error, ValueError) as exc:
+                messagebox.showerror("No se pudo restablecer", str(exc), parent=dialog)
+                return
+            messagebox.showinfo("Contraseña restablecida", "La cuenta ya puede iniciar sesión con la nueva contraseña.", parent=dialog)
+            dialog.destroy()
+
+        ttk.Button(frame, text="Restablecer", style="Login.TButton", command=save).pack(fill="x", pady=(20, 0))
 
     def _configure_first_admin(self) -> None:
         try:
@@ -405,6 +894,18 @@ class LoginWindow:
 
         if authenticated is None:
             self.password.set("")
+            bloqueado_hasta = obtener_bloqueo(
+                self.repository.conexion,
+                self.mode,
+                self.documento.get(),
+            )
+            if bloqueado_hasta and _esta_bloqueado(bloqueado_hasta, _ahora_utc_sin_zona()):
+                messagebox.showerror(
+                    "Cuenta bloqueada",
+                    "Se superó el límite de intentos. Intenta nuevamente cuando termine el bloqueo.",
+                    parent=self.root,
+                )
+                return
             messagebox.showerror(
                 "No se pudo iniciar sesión",
                 "Documento o contraseña incorrectos, o cuenta inactiva.",
@@ -414,10 +915,71 @@ class LoginWindow:
         self.password.set("")
         self.on_authenticated(authenticated)
 
+    def _open_client_password_recovery(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Recuperar contraseña de cliente")
+        dialog.geometry("500x520")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=(24, 20))
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Recuperar contraseña", font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="La respuesta correcta permitirá establecer una contraseña nueva.", wraplength=440).pack(anchor="w", pady=(5, 16))
+        usuario = tk.StringVar()
+        respuesta = tk.StringVar()
+        nueva = tk.StringVar()
+        confirmacion = tk.StringVar()
+        ttk.Label(frame, text="Nombre de usuario").pack(anchor="w", pady=(4, 2))
+        ttk.Entry(frame, textvariable=usuario).pack(fill="x")
+        pregunta_label = ttk.Label(frame, text="Primero consulta tu pregunta de seguridad.", wraplength=440)
+        pregunta_label.pack(anchor="w", pady=(15, 8))
+        ttk.Label(frame, text="Respuesta").pack(anchor="w", pady=(4, 2))
+        respuesta_entry = ttk.Entry(frame, textvariable=respuesta, state="disabled")
+        respuesta_entry.pack(fill="x")
+        ttk.Label(frame, text="Nueva contraseña (mínimo 8 caracteres)").pack(anchor="w", pady=(10, 2))
+        nueva_entry = ttk.Entry(frame, textvariable=nueva, show="*", state="disabled")
+        nueva_entry.pack(fill="x")
+        ttk.Label(frame, text="Confirmar nueva contraseña").pack(anchor="w", pady=(10, 2))
+        confirm_entry = ttk.Entry(frame, textvariable=confirmacion, show="*", state="disabled")
+        confirm_entry.pack(fill="x")
+        recover_button = ttk.Button(frame, text="Restablecer contraseña", state="disabled")
+
+        def load_question() -> None:
+            try:
+                question = obtener_pregunta_seguridad(self.repository.conexion, usuario.get())
+            except Error as exc:
+                messagebox.showerror("No se pudo consultar", str(exc), parent=dialog)
+                return
+            if not question:
+                messagebox.showerror("Sin pregunta de seguridad", "No existe una cuenta activa con pregunta configurada para ese usuario.", parent=dialog)
+                return
+            pregunta_label.configure(text=question)
+            for entry in (respuesta_entry, nueva_entry, confirm_entry):
+                entry.configure(state="normal")
+            recover_button.configure(state="normal")
+            respuesta_entry.focus_set()
+
+        def recover() -> None:
+            if nueva.get() != confirmacion.get():
+                messagebox.showerror("Contraseñas distintas", "Las contraseñas no coinciden.", parent=dialog)
+                return
+            try:
+                recuperar_password_cliente(self.repository.conexion, usuario.get(), respuesta.get(), nueva.get())
+            except (Error, ValueError) as exc:
+                messagebox.showerror("No se pudo recuperar", str(exc), parent=dialog)
+                return
+            messagebox.showinfo("Contraseña actualizada", "La contraseña fue restablecida. Ahora puedes iniciar sesión con la nueva contraseña.", parent=dialog)
+            dialog.destroy()
+
+        ttk.Button(frame, text="Mostrar pregunta", command=load_question).pack(fill="x", pady=(18, 6))
+        recover_button.configure(command=recover)
+        recover_button.pack(fill="x")
+
     def _open_client_registration(self) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title("Registro de cliente")
-        dialog.geometry("500x680")
+        dialog.geometry("500x820")
         dialog.resizable(False, False)
         dialog.transient(self.root)
         dialog.grab_set()
@@ -426,6 +988,7 @@ class LoginWindow:
         ttk.Label(frame, text="Crear cuenta de cliente", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(0, 14))
 
         fields: dict[str, tk.StringVar] = {}
+        password_entries: dict[str, ttk.Entry] = {}
         definitions = (
             ("usuario", "Nombre de usuario", False),
             ("documento", "RUT / Documento", False),
@@ -439,11 +1002,46 @@ class LoginWindow:
         for key, label, optional in definitions:
             fields[key] = tk.StringVar()
             ttk.Label(frame, text=f"{label}{' (opcional)' if optional else ''}").pack(anchor="w", pady=(5, 2))
-            ttk.Entry(
+            entry = ttk.Entry(
                 frame,
                 textvariable=fields[key],
                 show="*" if key in {"password", "confirmacion"} else "",
-            ).pack(fill="x", pady=(0, 4))
+            )
+            entry.pack(fill="x", pady=(0, 4))
+            if key in {"password", "confirmacion"}:
+                password_entries[key] = entry
+
+        show_registration_password = tk.BooleanVar(value=False)
+
+        def toggle_registration_password() -> None:
+            value = "" if show_registration_password.get() else "*"
+            for entry in password_entries.values():
+                entry.configure(show=value)
+
+        ttk.Checkbutton(
+            frame,
+            text="Mostrar contraseñas",
+            variable=show_registration_password,
+            command=toggle_registration_password,
+        ).pack(anchor="w", pady=(2, 4))
+
+        security_questions = (
+            "¿Cuál era el nombre de tu primera mascota?",
+            "¿Cuál es tu ciudad de nacimiento?",
+            "¿Cuál era tu apodo de infancia?",
+            "¿Cuál es tu comida favorita?",
+        )
+        fields["pregunta_seguridad"] = tk.StringVar(value=security_questions[0])
+        fields["respuesta_seguridad"] = tk.StringVar()
+        ttk.Label(frame, text="Pregunta de seguridad").pack(anchor="w", pady=(8, 2))
+        ttk.Combobox(
+            frame,
+            textvariable=fields["pregunta_seguridad"],
+            values=security_questions,
+            state="readonly",
+        ).pack(fill="x", pady=(0, 4))
+        ttk.Label(frame, text="Respuesta de seguridad").pack(anchor="w", pady=(5, 2))
+        ttk.Entry(frame, textvariable=fields["respuesta_seguridad"]).pack(fill="x", pady=(0, 4))
 
         def save() -> None:
             try:
@@ -457,6 +1055,8 @@ class LoginWindow:
                     fields["telefono"].get(),
                     fields["password"].get(),
                     fields["confirmacion"].get(),
+                    fields["pregunta_seguridad"].get(),
+                    fields["respuesta_seguridad"].get(),
                 )
             except (Error, ValueError) as exc:
                 messagebox.showerror("No se pudo registrar", str(exc), parent=dialog)
@@ -568,6 +1168,18 @@ def main() -> None:
         root.destroy()
         return
     try:
+        asegurar_esquema_credenciales(repository.conexion)
+    except Error as exc:
+        messagebox.showerror(
+            "No se pudo preparar la seguridad de acceso",
+            "No se pudieron crear las columnas de bloqueo o la tabla de sesiones. "
+            f"Ejecuta schemasa/migracion_credenciales.sql. {exc}",
+            parent=root,
+        )
+        repository.cerrar()
+        root.destroy()
+        return
+    try:
         crud_clientes.asegurar_esquema_acceso(repository.conexion)
     except Error as exc:
         messagebox.showerror(
@@ -616,7 +1228,38 @@ def main() -> None:
         from interfaz_turismo import TurismoApp
 
         try:
-            TurismoApp(root, repository, employee, show_login)
+            session_active = True
+
+            def logout() -> None:
+                nonlocal session_active
+                session_active = False
+                try:
+                    revocar_sesion(repository.conexion, employee.get("token_sesion"))
+                finally:
+                    show_login()
+
+            TurismoApp(root, repository, employee, logout)
+
+            def monitor_session() -> None:
+                nonlocal session_active
+                if not session_active:
+                    return
+                try:
+                    vigente = validar_sesion(repository.conexion, employee.get("token_sesion"))
+                except Error:
+                    vigente = False
+                if not vigente:
+                    session_active = False
+                    messagebox.showwarning(
+                        "Sesión expirada",
+                        "La sesión expiró, fue revocada o la cuenta fue desactivada.",
+                        parent=root,
+                    )
+                    show_login()
+                    return
+                root.after(60_000, monitor_session)
+
+            root.after(60_000, monitor_session)
         except ValueError as exc:
             messagebox.showerror("Rol sin permisos configurados", str(exc), parent=root)
             show_login()

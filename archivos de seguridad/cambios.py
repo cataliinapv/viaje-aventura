@@ -1,0 +1,22 @@
+##Cambios realizados:
+- archivos de seguridad/auth_bash.py
+  - Se mantiene PBKDF2-SHA256.
+  - Se agregaron constantes de seguridad:
+    - 5 intentos máximos.
+    - 15 minutos de bloqueo.
+    - sesiones de 8 horas.
+  - Generación segura de tokens.
+  - Hash SHA-256 de tokens.
+  - Hash ficticio para evitar diferencias de tiempo cuando el usuario no existe.
+- schemasa/migracion_credenciales.sql
+  - Agrega intentos_fallidos y bloqueado_hasta a clientes y empleados.
+  - Crea sesiones_autenticacion.
+  - Agrega índices, claves foráneas y validación del propietario de la sesión.
+- login.py
+  - Bloqueo temporal por intentos incorrectos.
+  - Reinicio del contador al iniciar sesión correctamente.
+  - Creación de sesión al autenticarse.
+  - Revocación de sesión al cerrar sesión.
+  - Verificación de empleados y roles activos.
+  - Uso de UTC compatible con DATETIME.
+  - Preparación automática de las columnas y tabla si no existen.
