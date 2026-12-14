@@ -1,3 +1,7 @@
+# Pruebas automatizadas de los CRUD y de las reglas de reservas.
+# Cada prueba incluye un comentario breve para identificar el comportamiento
+# que comprueba y el problema que ayuda a prevenir.
+
 from datetime import date
 from decimal import Decimal
 from uuid import UUID
@@ -25,6 +29,9 @@ class FakeCursor:
 
     def execute(self, query, params=()):
         self.connection.queries.append((query, params, self.dictionary))
+        self.lookup_rut = "AS id_cuenta, documento" in query
+        if self.lookup_rut:
+            return
         if self.connection.error is not None:
             raise self.connection.error
         if query.lstrip().upper().startswith(("DELETE", "UPDATE")):
@@ -34,6 +41,8 @@ class FakeCursor:
         return self.connection.one_row
 
     def fetchall(self):
+        if self.lookup_rut:
+            return []
         return self.connection.rows
 
     def close(self):
@@ -42,6 +51,7 @@ class FakeCursor:
 
 class FakeConnection:
     def __init__(self, one_row=None, rows=None):
+        self.in_transaction = False
         self.one_row = one_row
         self.rows = rows or []
         self.insert_id = 41
@@ -76,6 +86,8 @@ def _assert_missing_update_and_delete(connection, update, delete, record_id, val
         delete(connection, record_id)
 
 
+# Verifica altas, consultas, modificaciones y bajas de clientes con consultas
+# parametrizadas y con nombre y apellido almacenados en columnas separadas.
 def test_clientes_crud_uses_split_name_columns_and_parameterized_queries():
     client = {
         "id_cliente": 41,
@@ -124,6 +136,8 @@ def test_clientes_crud_uses_split_name_columns_and_parameterized_queries():
     )
 
 
+# Verifica que una reserva genere código de trazabilidad y conserve fechas y
+# valores monetarios decimales al crear, consultar, actualizar y eliminar.
 def referencia_antigua_reservas_crud_generates_trace_code_and_preserves_decimal_dates():
     reservation = {
         "id_reserva": 41,
@@ -213,6 +227,8 @@ def referencia_antigua_reservas_crud_generates_trace_code_and_preserves_decimal_
     )
 
 
+# Verifica la búsqueda de reservas por código, rango de fechas, cliente y día,
+# además de la anulación y el rechazo de rangos de fechas invertidos.
 def test_reservas_search_filters_and_cancellation():
     reservation = {
         "id_reserva": 41,
@@ -264,6 +280,8 @@ def test_reservas_search_filters_and_cancellation():
         )
 
 
+# Verifica la consulta de cupos disponibles cuando se excluye la reserva que
+# se está editando.
 def referencia_antigua_reservas_available_seats_exclude_current_reservation():
     connection = FakeConnection({"cupos_disponibles": 7})
 
@@ -280,6 +298,8 @@ def referencia_antigua_reservas_available_seats_exclude_current_reservation():
     assert params == (3,)
 
 
+# Verifica que una modificación de reserva ajuste los cupos del servicio solo
+# por la diferencia entre la cantidad anterior y la nueva.
 def referencia_antigua_actualizar_reserva_adjusts_service_cupos_by_difference():
     reservation = {
         "id_reserva": 41,
@@ -316,6 +336,8 @@ def referencia_antigua_actualizar_reserva_adjusts_service_cupos_by_difference():
     assert service_params == (2, 3, 2)
 
 
+# Verifica el CRUD de servicios, su capacidad máxima, sus cupos disponibles y
+# el cambio del estado activo.
 def referencia_antigua_servicios_crud_handles_active_flag_and_capacity():
     service = {
         "id_servicio": 41,
@@ -382,6 +404,8 @@ def referencia_antigua_servicios_crud_handles_active_flag_and_capacity():
     )
 
 
+# Verifica que el CRUD de tarifas conserve el precio decimal, sus fechas de
+# vigencia y el estado de la tarifa.
 def referencia_antigua_tarifas_crud_keeps_decimal_and_validity_dates():
     tariff = {
         "id_tarifa": 41,
@@ -425,6 +449,8 @@ def referencia_antigua_tarifas_crud_keeps_decimal_and_validity_dates():
     )
 
 
+# Verifica que las contraseñas de empleados se guarden como hash y que nunca
+# se devuelvan en las consultas de usuarios.
 def test_usuarios_crud_hashes_password_and_does_not_return_hash():
     employee = {
         "id_empleado": 41,
@@ -489,6 +515,8 @@ def test_usuarios_crud_hashes_password_and_does_not_return_hash():
     )
 
 
+# Verifica que un error de escritura haga rollback y cierre el cursor sin
+# confirmar cambios parciales.
 def test_mysql_write_error_rolls_back_and_closes_cursor():
     connection = FakeConnection()
     connection.error = Error("simulated write failure")
@@ -508,6 +536,8 @@ def test_mysql_write_error_rolls_back_and_closes_cursor():
 
 # Pruebas actualizadas para el esquema con paquetes y cupos por fecha.
 # Las pruebas anteriores se conservan como referencia histórica, sin ejecutarse.
+# Verifica el total de una reserva con cupos distintos por fecha y el guardado
+# de una fila de disponibilidad diaria para cada fecha seleccionada.
 def test_reservas_crear_calcula_total_y_guarda_cupos_por_fecha(monkeypatch):
     conn = FakeConnection({"capacidad_maxima": 10})
     verificar = []
@@ -529,6 +559,8 @@ def test_reservas_crear_calcula_total_y_guarda_cupos_por_fecha(monkeypatch):
     assert verificar and conn.commits == 1
 
 
+# Verifica que la disponibilidad diaria consulte todas las fechas y excluya la
+# reserva actual para no contarse dos veces al editarla.
 def test_reservas_disponibilidad_excluye_reserva_actual(monkeypatch):
     conn = FakeConnection()
     llamadas = []
@@ -541,6 +573,8 @@ def test_reservas_disponibilidad_excluye_reserva_actual(monkeypatch):
     assert len(llamadas) == 3 and all(item[2] == 41 for item in llamadas)
 
 
+# Verifica que la edición recalcule el total, compruebe el pago existente y
+# excluya los cupos de la misma reserva durante la validación.
 def test_actualizar_reserva_recalcula_y_excluye_su_propio_cupo(monkeypatch):
     existente = {"id_servicio": 3, "id_paquete": None, "id_cliente": 2, "estado": "CONFIRMADA"}
     conn = FakeConnection(existente)
@@ -569,6 +603,8 @@ def test_actualizar_reserva_recalcula_y_excluye_su_propio_cupo(monkeypatch):
     assert len([q for q, _, _ in conn.queries if "INSERT INTO reservas_cupos_fecha" in q]) == 2
 
 
+# Verifica creación y actualización de servicios, guardado de destinos y
+# rechazo de un servicio sin destinos obligatorios.
 def test_servicios_crear_actualizar_y_validar_requeridos(monkeypatch):
     conn = FakeConnection((0,))
     monkeypatch.setattr(crud_servicios, "_guardar_cupos_por_fecha", lambda *args: None)
@@ -586,6 +622,8 @@ def test_servicios_crear_actualizar_y_validar_requeridos(monkeypatch):
         crud_servicios.crear_servicio(conn, "Tour", "Desc", "09:00", inicio, fin, 10, id_tarifa=1, destinos={})
 
 
+# Verifica creación, consulta, actualización y desactivación de una tarifa con
+# precio decimal.
 def test_tarifas_crud_precio_decimal_y_estado():
     tariff = {"id_tarifa": 41, "temporada": "Verano", "precio_por_dia": Decimal("99.90"), "activa": True}
     conn = FakeConnection(tariff, [tariff])

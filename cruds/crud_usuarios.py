@@ -10,8 +10,10 @@ from cruds._db import (
     require_deleted_row,
     require_updated_row,
     required_insert_id,
+    rut_para_guardar,
 )
 from cruds._passwords import hash_password
+from rut import mostrar_rut_guardado
 
 
 def crear_usuario(
@@ -24,6 +26,7 @@ def crear_usuario(
     password: str,
     activo: bool = True,
 ) -> int:
+    documento = rut_para_guardar(connection, "empleados", documento)
     _, lastrowid = execute_write(
         connection,
         """
@@ -62,7 +65,7 @@ def obtener_usuario(connection: MySQLConnection, id_empleado: int) -> Row | None
 
 
 def listar_usuarios(connection: MySQLConnection) -> list[Row]:
-    return fetch_all(
+    filas = fetch_all(
         connection,
         """
         SELECT e.id_empleado, e.codigo, e.documento, e.nombre, e.apellido, e.usuario,
@@ -73,6 +76,9 @@ def listar_usuarios(connection: MySQLConnection) -> list[Row]:
         ORDER BY e.id_empleado
         """,
     )
+    for fila in filas:
+        fila["documento"] = mostrar_rut_guardado(fila["documento"])
+    return filas
 
 
 def actualizar_usuario(
@@ -86,6 +92,7 @@ def actualizar_usuario(
     activo: bool,
     password: str | None = None,
 ) -> Row:
+    documento = rut_para_guardar(connection, "empleados", documento, id_empleado)
     if password is None:
         execute_write(
             connection,

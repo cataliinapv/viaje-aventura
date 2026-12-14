@@ -36,7 +36,7 @@ class RevisionSeguridadTest(unittest.TestCase):
         ]
         with patch.object(login, "verify_password", return_value=False):
             with self.assertRaises(ValueError):
-                login.restablecer_password_admin(conn, "rut", "incorrecta", "cliente", "u", "nueva1234")
+                login.restablecer_password_admin(conn, "12.345.678-5", "incorrecta", "cliente", "u", "nueva1234")
         conn.commit.assert_called_once()
 
     def test_disponibilidad_descuenta_reservas_pendientes(self):

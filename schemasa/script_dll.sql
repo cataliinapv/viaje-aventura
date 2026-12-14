@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS clientes (
     activo BOOLEAN NOT NULL DEFAULT TRUE,
     fecha_inscripcion DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     fecha_baja DATETIME NULL DEFAULT NULL,
+    intentos_fallidos INT NOT NULL DEFAULT 0,
+    bloqueado_hasta DATETIME NULL DEFAULT NULL,
+    pregunta_seguridad VARCHAR(255) NULL,
+    respuesta_seguridad_hash VARCHAR(255) NULL,
     PRIMARY KEY (id_cliente),
     UNIQUE KEY documento (documento),
     UNIQUE KEY uq_clientes_codigo (codigo),
@@ -54,6 +58,8 @@ CREATE TABLE IF NOT EXISTS empleados (
     id_rol INT NOT NULL DEFAULT 2,
     rol ENUM('ADMIN', 'AGENTE', 'SUPERVISOR') NOT NULL DEFAULT 'AGENTE',
     activo BOOLEAN NOT NULL DEFAULT TRUE,
+    intentos_fallidos INT NOT NULL DEFAULT 0,
+    bloqueado_hasta DATETIME NULL DEFAULT NULL,
     PRIMARY KEY (id_empleado),
     UNIQUE KEY documento (documento),
     UNIQUE KEY usuario (usuario),
@@ -61,6 +67,26 @@ CREATE TABLE IF NOT EXISTS empleados (
     KEY fk_empleado_rol (id_rol),
     CONSTRAINT fk_empleado_rol FOREIGN KEY (id_rol)
         REFERENCES roles (id_rol) ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS sesiones_autenticacion (
+    id_sesion INT NOT NULL AUTO_INCREMENT,
+    tipo_usuario ENUM('EMPLEADO', 'CLIENTE') NOT NULL,
+    id_empleado INT NULL,
+    id_cliente INT NULL,
+    token_hash CHAR(64) NOT NULL,
+    expira_en DATETIME NOT NULL,
+    revocada BOOLEAN NOT NULL DEFAULT FALSE,
+    creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id_sesion),
+    UNIQUE KEY uq_sesion_token_hash (token_hash),
+    KEY fk_sesion_empleado (id_empleado),
+    KEY fk_sesion_cliente (id_cliente),
+    KEY idx_sesiones_expiracion (expira_en, revocada),
+    CONSTRAINT fk_sesion_empleado FOREIGN KEY (id_empleado)
+        REFERENCES empleados (id_empleado) ON UPDATE CASCADE,
+    CONSTRAINT fk_sesion_cliente FOREIGN KEY (id_cliente)
+        REFERENCES clientes (id_cliente) ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS destinos (

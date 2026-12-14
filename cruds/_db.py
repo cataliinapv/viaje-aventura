@@ -1,10 +1,40 @@
 from typing import Any
 
 from mysql.connector import Error, MySQLConnection
+from rut import validar_rut
 
 
 Row = dict[str, Any]
 Params = tuple[object, ...]
+
+
+def cuentas_por_rut(connection: MySQLConnection, tabla: str, rut: str) -> list[Row]:
+    """Incluye documentos anteriores que se guardaron sin los separadores."""
+    clave = {"clientes": "id_cliente", "empleados": "id_empleado"}[tabla]
+    cuerpo, dv = validar_rut(rut).split("-")
+    inicio, medio, fin = cuerpo.split(".")
+    variantes = tuple(
+        f"{inicio}{punto1}{medio}{punto2}{fin}{guion}{dv}"
+        for punto1 in (".", "") for punto2 in (".", "") for guion in ("-", "")
+    )
+    en_transaccion = connection.in_transaction
+    try:
+        return fetch_all(connection, f"""
+            SELECT {clave} AS id_cuenta, documento FROM {tabla}
+            WHERE documento IN (%s, %s, %s, %s, %s, %s, %s, %s)
+            LIMIT 2
+        """, variantes)
+    finally:
+        if not en_transaccion and connection.in_transaction:
+            connection.rollback()
+
+
+def rut_para_guardar(connection: MySQLConnection, tabla: str, documento: str,
+                     id_actual: int | None = None) -> str:
+    rut = validar_rut(documento)
+    if any(row["id_cuenta"] != id_actual for row in cuentas_por_rut(connection, tabla, rut)):
+        raise ValueError("Ya existe otra cuenta con ese RUT.")
+    return rut
 
 
 def fetch_one(

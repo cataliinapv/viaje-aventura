@@ -11,8 +11,10 @@ from cruds._db import (
     require_deleted_row,
     require_updated_row,
     required_insert_id,
+    rut_para_guardar,
 )
 from cruds._passwords import hash_password
+from rut import mostrar_rut_guardado
 
 _auth = import_module("archivos de seguridad.auth_bash")
 normalize_security_answer = _auth.normalize_security_answer
@@ -85,6 +87,7 @@ def crear_cliente(
     pregunta_seguridad: str | None = None,
     respuesta_seguridad: str | None = None,
 ) -> int:
+    documento = rut_para_guardar(connection, "clientes", documento)
     try:
         _, lastrowid = execute_write(
             connection,
@@ -123,7 +126,10 @@ def obtener_cliente(connection: MySQLConnection, id_cliente: int) -> Row | None:
 
 
 def listar_clientes(connection: MySQLConnection) -> list[Row]:
-    return fetch_all(connection, "SELECT * FROM clientes ORDER BY id_cliente")
+    filas = fetch_all(connection, "SELECT * FROM clientes ORDER BY id_cliente")
+    for fila in filas:
+        fila["documento"] = mostrar_rut_guardado(fila["documento"])
+    return filas
 
 
 def actualizar_cliente(
@@ -138,6 +144,7 @@ def actualizar_cliente(
     usuario: str | None = None,
     password: str | None = None,
 ) -> Row:
+    documento = rut_para_guardar(connection, "clientes", documento, id_cliente)
     execute_write(
         connection,
         """

@@ -6,6 +6,7 @@ from uuid import uuid4
 from mysql.connector import Error, MySQLConnection
 from modelos import ReservaCupoPersona, ReservaPaqueteServicio, ReservaCupoFecha
 from cruds.descuentos import validar_porcentaje
+from rut import mostrar_rut_guardado, rut_de_pasajero
 from cruds import crud_pagos
 
 from cruds._db import (
@@ -79,7 +80,7 @@ def _guardar_info_cupos(
             id_reserva=id_reserva, numero_cupo=numero,
             nombre=pasajero.get("nombre", "").strip() or None,
             apellido=pasajero.get("apellido", "").strip() or None,
-            documento=pasajero.get("documento", "").strip() or None,
+            documento=rut_de_pasajero(pasajero.get("documento") or "", numero),
         )
         cursor.execute(
             """
@@ -107,6 +108,9 @@ def obtener_info_cupos(
         """,
         (id_reserva,),
     )
+    for fila in filas:
+        if fila.get("documento"):
+            fila["documento"] = mostrar_rut_guardado(fila["documento"])
     return [ReservaCupoPersona.from_mapping(fila) for fila in filas]
 
 
@@ -1171,27 +1175,43 @@ def actualizar_reserva(
         cursor.close()
 
 
-def anular_reserva(connection: MySQLConnection, id_reserva: int) -> Row:
-    eliminar_reserva(connection, id_reserva)
+def anular_reserva(
+    connection: MySQLConnection, id_reserva: int, id_cliente: int | None = None
+) -> Row:
+    eliminar_reserva(connection, id_reserva, id_cliente=id_cliente)
     return require_updated_row(
         obtener_reserva(connection, id_reserva), "reservas", id_reserva
     )
 
 
-def eliminar_reserva(connection: MySQLConnection, id_reserva: int) -> None:
+def eliminar_reserva(
+    connection: MySQLConnection, id_reserva: int, id_cliente: int | None = None
+) -> None:
     cursor = connection.cursor(dictionary=True)
     try:
         cursor.execute(
-            "SELECT estado FROM reservas WHERE id_reserva = %s FOR UPDATE",
+            "SELECT estado, id_cliente FROM reservas WHERE id_reserva = %s FOR UPDATE",
             (id_reserva,),
         )
         reserva = cursor.fetchone()
         if reserva is None:
             raise LookupError(f"No existe el registro {id_reserva} en reservas.")
+        if id_cliente is not None and int(reserva["id_cliente"]) != int(id_cliente):
+            raise ValueError("No puedes cancelar una reserva de otro cliente.")
         if str(reserva["estado"]) == "FINALIZADA":
             raise ValueError("Una reserva finalizada no se puede anular.")
         cursor.execute(
             "UPDATE reservas SET estado = 'CANCELADA' WHERE id_reserva = %s",
+            (id_reserva,),
+        )
+        # Al anular se liberan los cupos diarios y los servicios de un paquete.
+        # Se conservan las filas para mantener el historial de la reserva.
+        cursor.execute(
+            "UPDATE reservas_cupos_fecha SET activo = FALSE WHERE id_reserva = %s",
+            (id_reserva,),
+        )
+        cursor.execute(
+            "UPDATE reservas_paquetes_servicios SET activo = FALSE WHERE id_reserva = %s",
             (id_reserva,),
         )
         connection.commit()

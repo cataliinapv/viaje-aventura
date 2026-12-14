@@ -66,7 +66,10 @@ class ModeloTabla(Mapping[str, Any]):
                 raise ValueError("El campo «fecha» debe ser una fecha válida.")
         if valor is not None and campo == "descuento_porcentaje":
             valor = validar_porcentaje(valor)
-        if valor is not None and campo in {"precio_por_dia", "tarifa_congelada", "total_calculado", "costo_diario_por_persona", "tarifa_diaria_congelada"}:
+        if valor is not None and campo in {
+            "precio_por_dia", "tarifa_congelada", "total_calculado",
+            "costo_diario_por_persona", "tarifa_diaria_congelada", "monto",
+        }:
             try:
                 monto = Decimal(str(valor))
             except (InvalidOperation, ValueError) as exc:
@@ -213,6 +216,16 @@ class Reserva(ModeloTabla):
         "id_tarifa", "id_paquete", "id_empleado", "fecha_inicio", "fecha_fin",
         "cantidad_cupos", "tarifa_congelada", "total_calculado", "estado",
         "fecha_creacion", "cantidad_menores", "detalles_pasajeros",
+    )
+
+
+@_instalar_getters_setters
+class PagoReserva(ModeloTabla):
+    """Pago simulado asociado a una reserva."""
+
+    campos = (
+        "id_pago", "id_reserva", "medio_pago", "monto", "folio_simulado",
+        "fecha_pago", "tipo_registro", "id_empleado",
     )
 
 

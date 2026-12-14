@@ -27,6 +27,7 @@ from cruds import (
 )
 from cruds._db import Row
 from cruds.descuentos import validar_porcentaje
+from rut import FORMATO_RUT, mostrar_rut_guardado, rut_de_pasajero, validar_rut
 
 
 BACKGROUND = "#F3F7F2"
@@ -45,6 +46,7 @@ def _formato_peso_simulado(monto: Decimal) -> str:
 
 FieldKind = Literal[
     "text",
+    "rut",
     "integer",
     "decimal",
     "discount",
@@ -118,7 +120,7 @@ MODULES = {
             ColumnSpec("fecha_baja", "Fecha de baja", 155),
         ),
         fields=(
-            FieldSpec("documento", "Documento"),
+            FieldSpec("documento", f"RUT ({FORMATO_RUT})", "rut"),
             FieldSpec("usuario", "Nombre de usuario", required=False),
             FieldSpec("nombre", "Nombre", "person_name"),
             FieldSpec("apellido", "Apellido", "person_name"),
@@ -241,7 +243,7 @@ MODULES = {
             ColumnSpec("estado", "Estado", 125),
         ),
         fields=(
-            FieldSpec("id_cliente", "Cliente (RUT)", "client"),
+            FieldSpec("id_cliente", f"RUT del cliente ({FORMATO_RUT})", "client"),
             FieldSpec("id_servicio", "Servicio individual", "service", required=False),
             FieldSpec("id_paquete", "Paquete turístico", "package", required=False),
             FieldSpec("id_tarifa", "Tarifa", "tariff", required=False),
@@ -329,7 +331,7 @@ MODULES = {
             ColumnSpec("bloqueado_hasta", "Bloqueado hasta", 155),
         ),
         fields=(
-            FieldSpec("documento", "Documento"),
+            FieldSpec("documento", f"RUT ({FORMATO_RUT})", "rut"),
             FieldSpec("nombre", "Nombre"),
             FieldSpec("apellido", "Apellido"),
             FieldSpec("usuario", "Nombre de usuario"),
@@ -389,8 +391,13 @@ ROLE_PERMISSIONS: dict[str, dict[str, frozenset[str]]] = {
         "tarifas": frozenset({"view"}),
     },
     "SUPERVISOR": {
-        module: _ALL_ACTIONS
-        for module in ("clientes", "servicios", "paquetes", "destinos", "reservas", "tarifas")
+        "clientes": frozenset({"view"}),
+        "servicios": _ALL_ACTIONS,
+        "paquetes": _ALL_ACTIONS,
+        "reservas": _ALL_ACTIONS,
+        "destinos": frozenset({"view"}),
+        "tarifas": frozenset({"view"}),
+        "usuarios": frozenset({"view"}),
     },
     "CLIENTE": {
         "reservas": frozenset({"view", "create"}),
@@ -416,6 +423,8 @@ def _parse_field(
 
     if field.kind == "text":
         return value
+    if field.kind == "rut":
+        return validar_rut(value)
     if field.kind == "person_name":
         if not re.fullmatch(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+(?:[ '-][A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)*", value):
             raise ValueError(f"«{field.label}» solo puede contener letras y espacios.")
@@ -481,6 +490,10 @@ def _parse_field(
             raise ValueError(f"Selecciona un rol existente para «{field.label}».")
         return role_ids_by_name[value]
     if field.kind in {"client", "service", "tariff", "package"}:
+        if field.kind == "client":
+            value = validar_rut(value)
+            if option_ids_by_label and option_ids_by_label.get(value) == 0:
+                raise ValueError("Hay varias fichas con ese RUT. Revisa el módulo de clientes.")
         if option_ids_by_label is None or value not in option_ids_by_label:
             if field.kind == "client":
                 raise ValueError("No se encontró un cliente con ese RUT.")
@@ -656,56 +669,77 @@ class TurismoApp:
         actions = self.actions_frame
         for child in actions.winfo_children():
             child.destroy()
+
+        # Se separan las acciones en dos filas para que los botones no queden
+        # ocultos cuando la ventana tiene poco ancho.
+        main_actions = ttk.Frame(actions, style="App.TFrame")
+        main_actions.pack(fill="x")
         if self._can("create"):
             ttk.Button(
-                actions,
+                main_actions,
                 text="+ Nuevo",
                 style="Primary.TButton",
                 command=self._new_record,
             ).pack(side="left")
         ttk.Button(
-            actions,
+            main_actions,
             text="Ver detalle",
             style="Secondary.TButton",
             command=self._view_record,
         ).pack(side="left", padx=(9, 0))
         if self._can("edit"):
             ttk.Button(
-                actions,
+                main_actions,
                 text="Editar",
                 style="Secondary.TButton",
                 command=self._edit_record,
             ).pack(side="left", padx=(9, 0))
         if self.current_module == "reservas":
             ttk.Button(
-                actions, text="Pagar", style="Secondary.TButton",
+                main_actions, text="Pagar", style="Secondary.TButton",
                 command=self._pagar_reserva,
             ).pack(side="left", padx=(9, 0))
             ttk.Button(
-                actions, text="Ver boleta", style="Secondary.TButton",
+                main_actions, text="Ver boleta", style="Secondary.TButton",
                 command=self._ver_boleta,
             ).pack(side="left", padx=(9, 0))
+            if self.role == "CLIENTE":
+                ttk.Button(
+                    main_actions,
+                    text="Cancelar reserva",
+                    style="Danger.TButton",
+                    command=self._cancelar_reserva,
+                ).pack(side="left", padx=(9, 0))
         if self.role == "ADMIN" and self.current_module in {"clientes", "usuarios"}:
             ttk.Button(
-                actions,
+                main_actions,
                 text="Desbloquear cuenta",
                 style="Secondary.TButton",
                 command=self._unlock_account,
             ).pack(side="left", padx=(9, 0))
         if self._can("delete"):
             ttk.Button(
-                actions,
+                main_actions,
                 text="Desactivar",
                 style="Danger.TButton",
                 command=self._delete_record,
             ).pack(side="left", padx=(9, 0))
+
+        utility_actions = ttk.Frame(actions, style="App.TFrame")
+        utility_actions.pack(fill="x", pady=(8, 0))
+        if self.role != "SUPERVISOR":
+            ttk.Button(
+                utility_actions,
+                text="Exportar Excel",
+                style="Secondary.TButton",
+                command=self._export_current_view,
+            ).pack(side="left")
         ttk.Button(
-            actions,
-            text="Exportar Excel",
+            utility_actions,
+            text="Actualizar",
             style="Secondary.TButton",
-            command=self._export_current_view,
-        ).pack(side="right", padx=(9, 0))
-        ttk.Button(actions, text="Actualizar", style="Secondary.TButton", command=self._refresh).pack(side="right")
+            command=self._refresh,
+        ).pack(side="left", padx=(9, 0))
 
     def _can(self, action: str, module: str | None = None) -> bool:
         module_key = module or self.current_module
@@ -1237,7 +1271,7 @@ class TurismoApp:
             f"Fecha: {pago['fecha_pago']}\n"
             f"Reserva: {pago['codigo_trazabilidad']}\n"
             f"Cliente: {pago['nombre']} {pago['apellido']}\n"
-            f"Documento: {pago['documento']}\n"
+            f"RUT: {mostrar_rut_guardado(pago['documento'])}\n"
             f"Medio: {medios.get(pago['medio_pago'], pago['medio_pago'])}\n"
             f"Total simulado: $ {_formato_peso_simulado(Decimal(str(pago['monto'])))} CLP\n\n"
             "No se realizó un cobro real ni se envió información al SII."
@@ -1507,6 +1541,50 @@ class TurismoApp:
         self.status.set("Registro desactivado; sus datos se conservaron")
         self._refresh()
 
+    def _cancelar_reserva(self) -> None:
+        """Permite al cliente cancelar su reserva y liberar sus cupos."""
+        if self.role != "CLIENTE" or self.current_module != "reservas":
+            return
+        record = self._selected_record()
+        if record is None:
+            messagebox.showinfo(
+                "Cancelar reserva",
+                "Selecciona una reserva de la tabla.",
+                parent=self.root,
+            )
+            return
+        if str(record.get("estado")) == "FINALIZADA":
+            messagebox.showinfo(
+                "Reserva finalizada",
+                "Una reserva finalizada no se puede cancelar.",
+                parent=self.root,
+            )
+            return
+        if str(record.get("estado")) == "CANCELADA":
+            messagebox.showinfo(
+                "Reserva cancelada",
+                "La reserva ya se encuentra cancelada.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Confirmar cancelacion",
+            "¿Quieres cancelar esta reserva? Los cupos se liberaran para otros clientes.",
+            parent=self.root,
+        ):
+            return
+        try:
+            crud_reservas.anular_reserva(
+                self.connection,
+                int(record["id_reserva"]),
+                id_cliente=int(self.employee["id_cliente"]),
+            )
+        except (Error, LookupError, ValueError) as exc:
+            messagebox.showerror("No se pudo cancelar", str(exc), parent=self.root)
+            return
+        self.status.set("Reserva cancelada; los cupos fueron liberados")
+        self._refresh()
+
     def _open_form(self, record: Row | None = None) -> None:
         action = "edit" if record is not None else "create"
         if not self._can(action):
@@ -1606,18 +1684,16 @@ class TurismoApp:
                 )
                 return
 
-            client_ids_by_label = {
-                str(row["documento"]): int(row["id_cliente"]) for row in clients
-                if bool(row["activo"])
-                and (
-                    self.role != "CLIENTE"
-                    or int(row["id_cliente"]) == int(self.employee["id_cliente"])
-                )
-                or (
-                    record is not None
-                    and int(row["id_cliente"]) == int(record.get("id_cliente", -1))
-                )
-            }
+            client_ids_by_label: dict[str, int] = {}
+            for row in clients:
+                client_id = int(row["id_cliente"])
+                if self.role == "CLIENTE" and client_id != int(self.employee["id_cliente"]):
+                    continue
+                if not row["activo"] and (record is None or client_id != record.get("id_cliente")):
+                    continue
+                rut = row["documento"]
+                # Dos fichas antiguas pueden contener el mismo RUT con separadores distintos.
+                client_ids_by_label[rut] = 0 if rut in client_ids_by_label else client_id
             service_rows_by_id = {
                 int(row["id_servicio"]): row for row in services
             }
@@ -2089,7 +2165,7 @@ class TurismoApp:
             ).pack(anchor="w")
             ttk.Label(
                 outer,
-                text="Puedes dejar cualquier campo en blanco.",
+                text=f"Todos los campos son opcionales. Formato del RUT: {FORMATO_RUT}.",
             ).pack(anchor="w", pady=(4, 12))
             canvas = tk.Canvas(outer, highlightthickness=0)
             scroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
@@ -2118,14 +2194,18 @@ class TurismoApp:
 
             def save_passengers() -> None:
                 nonlocal pasajeros_por_cupo
-                pasajeros_por_cupo = [
-                    {
-                        "nombre": name.get(),
-                        "apellido": surname.get(),
-                        "documento": document.get(),
-                    }
-                    for name, surname, document in entries
-                ]
+                try:
+                    pasajeros_por_cupo = [
+                        {
+                            "nombre": name.get(),
+                            "apellido": surname.get(),
+                            "documento": rut_de_pasajero(document.get(), numero) or "",
+                        }
+                        for numero, (name, surname, document) in enumerate(entries, start=1)
+                    ]
+                except ValueError as exc:
+                    messagebox.showerror("Revisa el RUT", str(exc), parent=editor)
+                    return
                 if "detalles_pasajeros" in variables:
                     variables["detalles_pasajeros"].set(
                         f"{len(pasajeros_por_cupo)} cupos con información opcional"

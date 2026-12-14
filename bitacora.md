@@ -142,53 +142,35 @@ Registro cronológico de las solicitudes realizadas y de las respuestas/cambios 
 
 ## Consulta 24
 
-**Solicitud:** Se pidió crear un README con todas las instrucciones, cambios, errores, relaciones y modificaciones de base de datos.
-
-**Respuesta:** Se creó `README.md` con instalación, configuración, permisos, reglas de reservas, relaciones entre tablas, migraciones SQL, historial de errores y comandos de verificación.
-
-## Consulta 25
-
-**Solicitud:** Se pidió esta bitácora separada, con cada consulta y la respuesta aplicada.
-
-**Respuesta:** Se creó este archivo `bitacora.md` con el historial cronológico de solicitudes y soluciones.
-
-## Consulta 26
-
-**Solicitud:** Se entregaron las estructuras de las 16 tablas y los triggers para crear un script completo que otra persona pudiera ejecutar en otro computador.
-
-**Respuesta:** Se creó `schemasa/script_dll.sql` con las 16 tablas, campos, índices, claves foráneas, restricciones `CHECK`, charset `utf8mb4`, roles iniciales y los 8 triggers de protección contra borrado físico.
-
-## Consulta 27
-
-**Solicitud:** GitHub rechazó el `push` porque detectó una clave GCP dentro de `puente_gemini.py`.
+**Solicitud:** GitHub rechazó el `push` porque detectó una clave API_KEY dentro de `puente_gemini.py`.
 
 **Respuesta:** Se explicó que borrar el archivo actual no elimina la clave del historial. Se indicó revocar/regenerar la clave, eliminar el archivo del historial con `git-filter-repo`, agregarlo al `.gitignore` y volver a subir la rama reescrita. También se explicó que el remoto `origin` podía desaparecer después de reescribir la historia y cómo agregarlo nuevamente.
 
-## Consulta 28
+## Consulta 25
 
 **Solicitud:** Se propuso agregar bloqueo por fuerza bruta y sesiones autenticadas mediante columnas de intentos, bloqueo temporal y una tabla de sesiones.
 
 **Respuesta:** Se revisó la propuesta y se recomendó mantener el hash PBKDF2 existente en lugar de migrar inmediatamente a Argon2id. Se identificaron las dependencias, diferencias de hash y necesidades de integración con Tkinter.
 
-## Consulta 29
+## Consulta 26
 
 **Solicitud:** Se pidió implementar la protección sin migrar las contraseñas actuales.
 
-**Respuesta:** Se agregaron constantes y utilidades de seguridad en `archivos de seguridad/auth_bash.py`, se creó `schemasa/migracion_credenciales.sql` y se conectó `login.py` para contar intentos, bloquear durante 15 minutos, crear sesiones de 8 horas y revocarlas al cerrar sesión.
+**Respuesta:** Se agregaron constantes y utilidades de seguridad en `archivos de seguridad/auth_bash.py`, se creó `schemasa/migracion_credenciales.sql` y se conectó `login.py` para contar intentos, bloquear durante 15 minutos, crear sesiones de 8 horas y revocarlas al cerrar sesión. Las contraseñas se guardan en `password_hash` usando PBKDF2-SHA256. Las respuestas se guardan en `respuesta_seguridad_hash`. Las sesiones guardan únicamente `token_hash`, calculado con SHA-256, mientras el token original se entrega a la sesión y no se persiste.
 
-## Consulta 30
+## Consulta 27
 
 **Solicitud:** La creación de `sesiones_autenticacion` falló con el error MySQL `1901` al usar el `CHECK` del propietario.
 
 **Respuesta:** Se eliminó ese `CHECK` porque la versión de MySQL/MariaDB no aceptaba la expresión. Se mantuvieron las claves foráneas y la validación se dejó controlada por la aplicación.
 
-## Consulta 31
+## Consulta 28
 
 **Solicitud:** El administrador podía ver que el usuario estaba activo, pero no tenía una opción visual para desbloquear una cuenta bloqueada.
 
 **Respuesta:** Se agregaron las columnas `Intentos` y `Bloqueado hasta` a Clientes y Usuarios, junto con el botón ADMIN **Desbloquear cuenta**. Este botón reinicia intentos, elimina el bloqueo y activa la cuenta.
 
-## Consulta 32
+## Consulta 29
 
 **Solicitud:** Se pidió recuperación de contraseña para clientes mediante una pregunta de seguridad configurada al registrar la cuenta.
 
@@ -196,21 +178,21 @@ Registro cronológico de las solicitudes realizadas y de las respuestas/cambios 
 
 **Nota de seguridad:** No se muestra la contraseña anterior porque se almacena como hash PBKDF2 y no puede recuperarse de forma segura.
 
-## Consulta 33
+## Consulta 30
 
 **Solicitud:** Se pidió agregar visibilidad para las contraseñas en el login.
 
 **Respuesta:** Se agregaron controles **Mostrar contraseña** en el inicio de sesión y **Mostrar contraseñas** en el registro de clientes. Las claves permanecen ocultas por defecto.
 
-## Consulta 34
+## Consulta 31
 
-**Solicitud:** Se preguntó si el proyecto cumplía encapsulamiento, herencia, polimorfismo y abstracción.
+**Solicitud:** Se preguntó si el proyecto cumplía bien el encapsulamiento, herencia, polimorfismo y abstracción.
 
 **Respuesta:** Se determinó que ya existían encapsulamiento práctico, abstracción mediante repositorios/configuración y polimorfismo funcional mediante callbacks y funciones CRUD. Se señaló que faltaba una herencia explícita para demostrar completamente los cuatro pilares.
 
-## Consulta 35
+## Consulta 32
 
-**Solicitud:** Se pidió incorporar formalmente abstracción y polimorfismo.
+**Solicitud:** Se pidió mejorar formalmente abstracción y polimorfismo.
 
 **Respuesta:** Se creó `cruds/abstracciones.py` con:
 
@@ -220,29 +202,35 @@ Registro cronológico de las solicitudes realizadas y de las respuestas/cambios 
 
 `TurismoApp` ahora usa esas implementaciones para listar, crear, actualizar y eliminar módulos mediante una interfaz común.
 
-## Consulta 36
+## Consulta 33
 
 **Solicitud:** Se pidió crear en `auditoria.py` el código necesario para descargar las vistas de las tablas en CSV.
 
 **Respuesta:** Se implementó `cruds/auditoria.py` con exportación de filas, exportación de `Treeview` y exportación segura de tablas autorizadas. Se agregó el botón **Exportar CSV** a los módulos.
 
+## Consulta 34
+
+**Solicitud:** Se observó que `pagos_reserva` tenía operaciones de persistencia, pero no una entidad Python con getters ni setters.
+
+**Respuesta:** Se revisó el código y se comprobó que los pagos se manejaban mediante funciones en `cruds/crud_pagos.py`, sin una entidad propia en `modelos.py`. Se decidió crear una clase de dominio para que el código y el modelo conceptual tuvieran la misma representación.
+
+## Consulta 35
+
+**Solicitud:** Se pidió crear la clase de pagos directamente en el código.
+
+**Respuesta:** Se agregó `PagoReserva` en `modelos.py`. La clase hereda de `ModeloTabla`, declara `id_pago`, `id_reserva`, `medio_pago`, `monto`, `folio_simulado`, `fecha_pago`, `tipo_registro` e `id_empleado`, y recibe getters y setters mediante `_instalar_getters_setters`, igual que las demás entidades. También se incorporó la validación positiva para `monto`.
+
+## Consulta 36
+
+**Solicitud:** Se pidió documentar y registrar las pruebas manuales realizadas durante el desarrollo, incluyendo los errores de RUT y el ingreso de más cupos que los disponibles.
+
+**Respuesta:** Se agregaron comentarios `#` con pasos y resultados esperados para login, RUT, reservas, paquetes, fechas, cupos, menores, pasajeros, pagos, seguridad, permisos, auditoría e instalación.
+
 ## Consulta 37
 
-**Solicitud:** Se indicó que CSV se veía mal y se pidió guardar como Excel.
+**Solicitud:** Se pidió actualizar esta bitácora con las consultas recientes y las consultas de seguridad.
 
-**Respuesta:** Se agregó exportación `.xlsx` con `openpyxl`, encabezados con formato, filtros automáticos, primera fila congelada y anchos de columnas ajustados. También se agregó `openpyxl` a `requirements.txt`.
-
-## Consulta 38
-
-**Solicitud:** Para el cliente se pidió ocultar Código y Empleado en reservas, y Código y Activo en servicios y paquetes.
-
-**Respuesta:** Se agregó filtrado de columnas por rol. El cliente ya no ve esas columnas en la tabla, en **Ver detalle** ni en la exportación Excel. Administradores y empleados mantienen la vista completa.
-
-## Consulta 39
-
-**Solicitud:** Se pidió continuar esta bitácora con todo lo conversado posteriormente.
-
-**Respuesta:** Se agregaron estas consultas desde la creación del esquema SQL hasta los cambios de seguridad, recuperación de contraseña, POO, exportación Excel y vistas restringidas para clientes.
+**Respuesta:** Se conservaron las consultas de implementación, validaciones, pruebas y seguridad, y se retiraron los registros que no describían cambios de código.
 
 ## Archivos modificados o agregados relacionados
 
@@ -256,5 +244,4 @@ Registro cronológico de las solicitudes realizadas y de las respuestas/cambios 
 - `schemasa/migracion_paquetes_reservas.sql`: reservas por paquete.
 - `schemasa/migracion_menores_reservas.sql`: menores y detalles de pasajeros.
 - `schemasa/migracion_info_cupos.sql`: información por cupo reservado.
-- `README.md`: documentación general del sistema.
 

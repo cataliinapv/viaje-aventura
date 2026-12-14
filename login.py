@@ -10,7 +10,8 @@ from conexion import ReservaRepositorio
 from cruds import crud_clientes
 from cruds import crud_reservas
 from cruds import crud_pagos
-from cruds._db import Row, fetch_one
+from cruds._db import Row, cuentas_por_rut, fetch_one
+from rut import FORMATO_RUT, validar_rut
 from cruds._passwords import hash_password, verify_password
 _auth = import_module("archivos de seguridad.auth_bash")
 LOCKOUT_MINUTES = _auth.LOCKOUT_MINUTES
@@ -150,10 +151,20 @@ def validar_sesion(connection: MySQLConnection, token: str | None) -> bool:
             connection.rollback()
 
 
+def _documento_empleado_guardado(connection: MySQLConnection, documento: str) -> str:
+    rut = validar_rut(documento)
+    filas = cuentas_por_rut(connection, "empleados", rut)
+    if len(filas) > 1:
+        raise ValueError("Hay varias cuentas de empleado con ese RUT. Contacta al administrador.")
+    return filas[0]["documento"] if filas else rut
+
+
 def obtener_bloqueo(
     connection: MySQLConnection, modo: str, identificador: str
 ) -> datetime | None:
     tabla, columna = ("clientes", "usuario") if modo == "cliente" else ("empleados", "documento")
+    if modo != "cliente":
+        identificador = _documento_empleado_guardado(connection, identificador)
     ya_habia_transaccion = connection.in_transaction
     cursor = connection.cursor(dictionary=True)
     try:
@@ -183,6 +194,7 @@ def restablecer_password_admin(
     cursor = connection.cursor(dictionary=True)
     try:
         connection.start_transaction()
+        documento_admin = _documento_empleado_guardado(connection, documento_admin)
         cursor.execute(
             """
             SELECT e.id_empleado, e.password_hash, e.bloqueado_hasta
@@ -215,6 +227,7 @@ def restablecer_password_admin(
             tabla, columna, id_columna = "clientes", "usuario", "id_cliente"
         else:
             tabla, columna, id_columna = "empleados", "documento", "id_empleado"
+            identificador_objetivo = _documento_empleado_guardado(connection, identificador_objetivo)
         cursor.execute(
             f"SELECT {id_columna} FROM {tabla} WHERE {columna} = %s FOR UPDATE",
             (identificador_objetivo.strip(),),
@@ -476,6 +489,7 @@ def autenticar_empleado(
     cursor = connection.cursor(dictionary=True)
     try:
         connection.start_transaction()
+        documento = _documento_empleado_guardado(connection, documento)
         cursor.execute(
             """
             SELECT e.id_empleado, e.documento, e.nombre, e.apellido, e.usuario,
@@ -528,7 +542,7 @@ def autenticar_empleado(
                 "nombre_rol",
             )
         } | {"token_sesion": token, "id_sesion": id_sesion, "expira_en": expira}
-    except Error:
+    except (Error, ValueError):
         connection.rollback()
         raise
     finally:
@@ -543,6 +557,7 @@ def configurar_primer_admin(
     cursor = connection.cursor()
     try:
         connection.start_transaction()
+        documento = _documento_empleado_guardado(connection, documento)
         cursor.execute(
             "SELECT id_rol FROM roles WHERE nombre_rol = %s FOR UPDATE",
             ("ADMIN",),
@@ -715,6 +730,15 @@ class LoginWindow:
             padding=(16, 10),
             font=("Segoe UI", 10, "bold"),
         )
+        style.map("Login.TButton", background=[("active", SEA_DARK)])
+        style.configure(
+            "LoginSecondary.TButton",
+            background="#E8E8E8",
+            foreground=TEXT,
+            padding=(16, 10),
+            font=("Segoe UI", 10),
+        )
+        style.map("LoginSecondary.TButton", background=[("active", "#D6D6D6")])
 
     def _build_layout(self) -> None:
         frame = ttk.Frame(self.root, style="Login.TFrame", padding=(42, 34))
@@ -736,7 +760,7 @@ class LoginWindow:
         card.pack(fill="x")
         ttk.Label(
             card,
-            text="Nombre de usuario" if self.mode == "cliente" else "RUT / Documento",
+            text="Nombre de usuario" if self.mode == "cliente" else f"RUT ({FORMATO_RUT})",
         ).pack(anchor="w")
         document_entry = ttk.Entry(card, textvariable=self.documento, font=("Segoe UI", 11))
         document_entry.pack(fill="x", pady=(5, 16))
@@ -769,21 +793,25 @@ class LoginWindow:
             ttk.Button(
                 card,
                 text="Crear cuenta de cliente",
+                style="LoginSecondary.TButton",
                 command=self._open_client_registration,
             ).pack(fill="x", pady=(10, 0))
             ttk.Button(
                 card,
                 text="Recuperar contraseña",
+                style="LoginSecondary.TButton",
                 command=self._open_client_password_recovery,
             ).pack(fill="x", pady=(10, 0))
         ttk.Button(
             card,
             text="Volver",
+            style="LoginSecondary.TButton",
             command=self.on_back,
         ).pack(fill="x", pady=(10, 0))
         ttk.Button(
             card,
             text="Restablecer contraseña (ADMIN)",
+            style="LoginSecondary.TButton",
             command=self._open_password_recovery,
         ).pack(fill="x", pady=(10, 0))
         document_entry.bind("<Return>", lambda _event: password_entry.focus_set())
@@ -810,7 +838,7 @@ class LoginWindow:
 
         values: dict[str, tk.StringVar] = {}
         definitions = (
-            ("admin_documento", "Documento del administrador", False),
+            ("admin_documento", f"RUT del administrador ({FORMATO_RUT})", False),
             ("admin_password", "Contraseña del administrador", True),
         )
         for key, label, secret in definitions:
@@ -889,6 +917,9 @@ class LoginWindow:
                     self.password.get(),
                 )
             )
+        except ValueError as exc:
+            messagebox.showerror("Revisa el RUT", str(exc), parent=self.root)
+            return
         except Error as exc:
             messagebox.showerror("Error de MySQL", str(exc), parent=self.root)
             return
@@ -992,7 +1023,7 @@ class LoginWindow:
         password_entries: dict[str, ttk.Entry] = {}
         definitions = (
             ("usuario", "Nombre de usuario", False),
-            ("documento", "RUT / Documento", False),
+            ("documento", f"RUT ({FORMATO_RUT})", False),
             ("nombre", "Nombre", False),
             ("apellido", "Apellido", False),
             ("correo", "Correo", False),
@@ -1105,7 +1136,7 @@ class LoginWindow:
             text="Inicialización única del administrador",
             font=("Segoe UI", 14, "bold"),
         ).pack(anchor="w", pady=(0, 16))
-        ttk.Label(frame, text="Documento del empleado con rol ADMIN").pack(anchor="w")
+        ttk.Label(frame, text=f"RUT del administrador ({FORMATO_RUT})").pack(anchor="w")
         ttk.Entry(frame, textvariable=document).pack(fill="x", pady=(4, 12))
         ttk.Label(frame, text="Nueva contraseña (mínimo 8 caracteres)").pack(anchor="w")
         ttk.Entry(frame, textvariable=password, show="*").pack(
